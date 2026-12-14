@@ -839,7 +839,7 @@ const Vault = {
 };
 
 const Server = {
-  ok: false, info: null, rev: null, pending: null, timer: null, busy: false, again: false, conflict: false, failed: false,
+  ok: false, info: null, rev: null, pending: null, timer: null, busy: false, again: false, conflict: false, failed: false, other: null,
   async boot() {
     if (!/^https?:$/.test(location.protocol)) return;
     try {
@@ -856,11 +856,35 @@ const Server = {
     this.ok = true; this.rev = j.rev;
     await this.loadAccess();
     fetch('api/backups', { cache: 'no-store' }).then(r => r.ok ? r.json() : null).then(b => { this.backups = b; if (b && location.hash === '#konten') render(); }).catch(() => { });
-    if (j.data) { DB = ensureModel(j.data); Store.local(DB); }
+    // Liegen im Browser noch Änderungen, die der Server nicht bekommen hat (Server weg, Tab zu früh geschlossen, neuerer Stand)?
+    let open = j.data ? Store.unsaved() : null;
+    if (open && JSON.stringify(open.data) === JSON.stringify(j.data)) open = null;   // kam doch noch an, nur die Antwort fehlte
+    if (open && this.readOnly()) {
+      DB = ensureModel(j.data);
+      toast('In diesem Browser liegen Änderungen, die noch nicht auf dem Server sind. Sie bleiben erhalten, bis du Kontor wieder mit Schreibrecht öffnest.', null, 9000);
+    } else if (open && open.rev === j.rev) {
+      DB = ensureModel(open.data); this.queue(DB);
+      toast('Änderungen aus diesem Browser, die noch nicht auf dem Server waren, werden jetzt gespeichert.', null, 8000);
+    } else if (open) {
+      // Beide Seiten haben sich geändert: nichts überschreiben, sondern fragen
+      this.conflict = true; this.rev = open.rev; this.other = j; DB = ensureModel(open.data);
+      updateFoot(); render(); ED = { mode: 'conflict', at: open.at }; return showDialog();
+    } else if (j.data) { Store.mark(null); DB = ensureModel(j.data); Store.local(DB); }
     else if (DB.tx.length || Object.keys(DB.accounts).length) { this.queue(DB); toast('Deine Daten aus diesem Browser werden jetzt auf dem Server gespeichert.', null, 8000); }
+    this.ready();
+  },
+  ready() {
     updateFoot(); render(); Drop.start();
     // Kurse für Fonds in Rentenverträgen, höchstens alle 15 Minuten
     const age = quoteAge(); if (pensionIsins().length && (!age || Date.now() - Date.parse(age) > 15 * 60e3)) setTimeout(() => refreshQuotes(true), 1500);
+  },
+  /* Auswahl im Dialog: Stand dieses Browsers behalten (true) oder den vom Server laden */
+  resolve(keep) {
+    const o = this.other; if (!o) return;
+    this.other = null; this.conflict = false; this.rev = o.rev;
+    if (keep) Store.save(DB); else { Store.mark(null); DB = ensureModel(o.data); Store.local(DB); }
+    UI.year = null; closeDialog(); this.ready();
+    toast(keep ? 'Der Stand aus diesem Browser gilt und wird auf dem Server gespeichert.' : 'Stand vom Server geladen.');
   },
   /* Zugriffsregeln: kommt die Anfrage von außerhalb des Heimnetzes (z. B. VPN), kann der Server „nur lesen“ verlangen */
   async loadAccess() {
@@ -880,11 +904,12 @@ const Server = {
       const r = await fetch('api/data', { method: 'PUT', headers: { 'Content-Type': 'application/json', 'If-Match': String(this.rev) }, body: JSON.stringify(d) });
       if (r.status === 409) {
         this.conflict = true; updateFoot();
-        toast('Auf dem Server liegt ein neuerer Stand, vermutlich von einem anderen Gerät. Deine letzte Änderung ist nur in diesem Browser.', { label: 'Neu laden', run: () => location.reload() }, 60000);
+        toast('Auf dem Server liegt ein neuerer Stand, vermutlich von einem anderen Gerät. Deine letzte Änderung ist nur in diesem Browser. Nach dem Neuladen wählst du, welcher Stand gilt.', { label: 'Neu laden', run: () => location.reload() }, 60000);
         return;
       }
       if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || 'HTTP ' + r.status);
       this.rev = (await r.json()).rev;
+      Store.mark(this.pending && !Store.full ? this.rev : null);
       if (this.failed) { this.failed = false; updateFoot(); toast('Server wieder erreichbar, alles gespeichert.'); }
     } catch (e) {
       if (!this.pending) this.pending = d;
@@ -896,6 +921,18 @@ const Server = {
     }
   }
 };
+/* Browser und Server haben verschiedene Stände: der Nutzer entscheidet, welcher gilt */
+function conflictForm() {
+  const o = Server.other, when = x => x ? new Date(x).toLocaleString('de-DE', { dateStyle: 'short', timeStyle: 'short' }) : 'unbekannt';
+  const row = (name, at, d, k) => `<tr><td><b>${name}</b></td><td>${when(at)}</td><td class="r num">${d.tx.length}</td><td class="r"><button type="button" data-ed="${k}">Als Datei sichern</button></td></tr>`;
+  return `<form id="ed-form" class="ed" novalidate>
+    <div class="row spread"><h2>Welcher Stand soll gelten?</h2><button type="button" class="icon" data-ed="close" aria-label="Schließen">✕</button></div>
+    <p>In diesem Browser liegen Änderungen, die nicht auf dem Server angekommen sind. Dort wurde inzwischen etwas anderes gespeichert, vermutlich von einem anderen Gerät. Kontor kann beide Stände nicht zusammenführen. Der nicht gewählte Stand geht verloren, sichere ihn bei Bedarf vorher als Datei.</p>
+    <div class="table-wrap"><table><thead><tr><th>Stand</th><th>Zuletzt geändert</th><th class="r">Buchungen</th><th></th></tr></thead><tbody>
+      ${row('Dieser Browser', ED.at, DB, 'cf-save-local')}${row('Server', o.saved, o.data, 'cf-save-server')}</tbody></table></div>
+    <div class="row spread ed-foot"><button type="button" data-ed="cf-local">Stand dieses Browsers behalten</button><button type="button" data-ed="cf-server">Stand vom Server laden</button></div>
+  </form>`;
+}
 function updateFoot() {
   const el = document.querySelector('.foot'); if (!el) return;
   el.textContent = !Server.ok ? 'Prototyp. Daten bleiben in diesem Browser.'
@@ -905,7 +942,17 @@ function updateFoot() {
 }
 window.addEventListener('beforeunload', e => { if (Server.pending || Server.busy) { e.preventDefault(); e.returnValue = ''; } });
 const Store = {
+  full: false,   // letzter Stand passte nicht in den Browser-Speicher
   get KEY() { return 'finanzmanager-v1' + (Profile.id === 'main' ? '' : ':' + Profile.id); },
+  /* Merker „im Browser liegt etwas, das der Server noch nicht hat“, mit dem Server-Stand, auf dem die Änderungen beruhen */
+  get OPEN() { return 'kontor-offen:' + Profile.id; },
+  mark(rev) { try { if (rev == null) localStorage.removeItem(this.OPEN); else localStorage.setItem(this.OPEN, JSON.stringify({ rev, at: new Date().toISOString() })); } catch (e) { } },
+  unsaved() {
+    try {
+      const o = JSON.parse(localStorage.getItem(this.OPEN)), d = o && JSON.parse(localStorage.getItem(this.KEY));
+      return d && d.version === 1 && Array.isArray(d.tx) ? { rev: o.rev, at: o.at, data: d } : null;
+    } catch (e) { return null; }
+  },
   local(d) { try { localStorage.setItem(this.KEY, JSON.stringify(d)); } catch (e) { } },
   empty: () => ({ version: 1, seq: 0, accounts: {}, institutes: {}, categories: {}, classes: [], tx: [], imports: [] }),
   load() {
@@ -914,8 +961,10 @@ const Store = {
   },
   save(d) {
     Server.queue(d);
-    try { localStorage.setItem(this.KEY, JSON.stringify(d)); return true; }
-    catch (e) { if (Server.ok) return true; toast('Speichern fehlgeschlagen: ' + e.message); return false; }
+    const ro = Server.readOnly();
+    if (ro && this.unsaved()) return true;   // Änderungen, die noch auf den Server müssen, nicht überschreiben
+    try { localStorage.setItem(this.KEY, JSON.stringify(d)); this.full = false; if (Server.ok && !ro) this.mark(Server.rev); return true; }
+    catch (e) { this.full = true; if (Server.ok) return true; toast('Speichern fehlgeschlagen: ' + e.message); return false; }
   }
 };
 /* ---------- Institute ----------
@@ -1555,7 +1604,7 @@ function showDialog() {
     $('#payeelist').innerHTML = p.map(x => `<option value="${esc(x)}">`).join('');
   }
   if (TOAST_EL.parentNode === d) document.body.appendChild(TOAST_EL);   // sonst löscht das Neuzeichnen die Meldung
-  d.innerHTML = ED.mode === 'tx' ? txForm() : ED.mode === 'rule' ? ruleForm() : ED.mode === 'contract' ? contractForm() : ED.mode === 'loan' ? loanForm() : ED.mode === 'inst' ? instForm() : ED.mode === 'fints' ? fintsForm() : ED.mode === 'prefs' ? prefsForm() : ED.mode === 'group' ? groupForm() : ED.mode === 'profiles' ? profilesForm() : ED.mode === 'cash' ? cashForm() : ED.mode === 'syncsum' ? syncSumForm() : acctForm();
+  d.innerHTML = ED.mode === 'tx' ? txForm() : ED.mode === 'rule' ? ruleForm() : ED.mode === 'contract' ? contractForm() : ED.mode === 'loan' ? loanForm() : ED.mode === 'inst' ? instForm() : ED.mode === 'fints' ? fintsForm() : ED.mode === 'prefs' ? prefsForm() : ED.mode === 'group' ? groupForm() : ED.mode === 'profiles' ? profilesForm() : ED.mode === 'cash' ? cashForm() : ED.mode === 'syncsum' ? syncSumForm() : ED.mode === 'conflict' ? conflictForm() : acctForm();
   enhanceDates(d);
   if (!d.open) d.showModal();
   placeToast();
@@ -4046,6 +4095,8 @@ const Drop = {
   },
   async run(manual) {
     if (!Server.ok || this.busy) return;
+    // Ungeklärter Stand: Dateien liegen lassen, sonst wären sie abgelegt und ihre Buchungen gingen beim Laden vom Server verloren
+    if (Server.conflict) { if (manual) toast('Bitte zuerst neu laden und den gültigen Stand wählen.'); return; }
     this.busy = true; if (manual) render();
     const done = [];
     try {
@@ -6083,6 +6134,11 @@ function editorClick(t) {
     return;
   }
   if (ED.mode === 'profiles') return profileClick(t, a);
+  if (ED.mode === 'conflict') {
+    if (a === 'cf-save-local') downloadBackup(DB, 'browser'); else if (a === 'cf-save-server') downloadBackup(Server.other.data, 'server');
+    else Server.resolve(a === 'cf-local');
+    return;
+  }
   if (ED.mode === 'cash') {
     if (a === 'cashcat') { readCash(); ED.category = ED.category === t.dataset.cat ? '' : t.dataset.cat; showDialog(); }
     else if (a === 'cashmore') saveCash(true);
@@ -6448,10 +6504,10 @@ function serverBackupInfo() {
     `${b.update.count} vor Updates${b.update.last ? ` (zuletzt vor ${esc(b.update.last.replace(/^kontor-vor-|-\d{8}-\d{6}\.json$/g, ''))})` : ''}`] : [];
   return `<p class="muted">Kontor ${esc(v || '?')} läuft auf deinem Server. Er sichert die Daten selbst${b ? `: ${parts.join(', ')}` : ''}. Sie liegen im Datenordner unter „backups“.</p>`;
 }
-function downloadBackup() {
-  const blob = new Blob([JSON.stringify(DB)], { type: 'application/json' });
+function downloadBackup(d = DB, what = '') {
+  const blob = new Blob([JSON.stringify(d)], { type: 'application/json' });
   const a = document.createElement('a');
-  a.href = URL.createObjectURL(blob); a.download = `kontor-backup-${TODAY}.json`;
+  a.href = URL.createObjectURL(blob); a.download = `kontor-backup-${what ? what + '-' : ''}${TODAY}.json`;
   document.body.appendChild(a); a.click(); a.remove();
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 }
