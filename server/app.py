@@ -14,6 +14,7 @@ Umgebungsvariablen:
   FINTS_PRODUCT_ID  bei der Deutschen Kreditwirtschaft registrierte Produkt-ID
   BACKUP_KEEP       Anzahl stündlicher Sicherungen (Standard 72)
   BACKUP_DAYS       Anzahl täglicher Sicherungen (Standard 30)
+  ALLOWED_HOSTS     zusätzliche Hostnamen (z. B. hinter einem Reverse Proxy), kommagetrennt
 
 Anmeldung per Browser-Dialog (Benutzername beliebig). Passwort vergessen: DATA_DIR/auth.json löschen
 und APP_PASSWORD neu setzen.
@@ -75,12 +76,44 @@ BACKUP_KEEP = int(os.environ.get('BACKUP_KEEP', '72'))
 BACKUP_DAYS = int(os.environ.get('BACKUP_DAYS', '30'))
 UPDATE_KEEP = 10
 MAX_BODY = 64 * 1024 * 1024
+# Hostnamen, unter denen Kontor antwortet (Schutz gegen DNS-Rebinding). IP-Adressen, Namen ohne Punkt und lokale
+# Endungen sind immer erlaubt; eigene Namen (z. B. für einen Reverse Proxy) kommagetrennt, „.example.org“ = alle darunter.
+ALLOWED_HOSTS = [h.strip().lower().rstrip('.') for h in os.environ.get('ALLOWED_HOSTS', '').split(',') if h.strip()]
+LOCAL_SUFFIXES = ('.local', '.localhost', '.home.arpa', '.lan', '.internal', '.fritz.box')
+# Diese Dateitypen zeigt der Browser direkt an; alles andere (HTML, SVG, …) nur als Download, sonst liefe ein Skript
+# darin unter der Adresse von Kontor und könnte alle Daten lesen.
+INLINE_TYPES = {'application/pdf', 'image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/bmp'}
 
 OLD_DATA_FILE = os.path.join(DATA_DIR, 'finanzmanager.json')   # Name bis zur Umbenennung in Kontor
 AUTH_FILE = os.path.join(DATA_DIR, 'auth.json')
 ACCESS_FILE = os.path.join(DATA_DIR, 'access.json')
 PROFILES_FILE = os.path.join(DATA_DIR, 'profiles.json')
 LOCK = threading.Lock()
+
+
+def _hostname(netloc):
+    """„Name:Port“ oder „[IPv6]:Port“ -> Name in Kleinbuchstaben"""
+    h = (netloc or '').strip().lower()
+    if h.startswith('['):
+        return h[1:h.find(']')] if ']' in h else h[1:]
+    return h.rsplit(':', 1)[0] if h.count(':') == 1 else h
+
+
+def explicitly_allowed(name):
+    return any(name == a or (a.startswith('.') and (name.endswith(a) or name == a[1:])) for a in ALLOWED_HOSTS)
+
+
+def host_allowed(name):
+    """Antwortet Kontor unter diesem Hostnamen? Fremde Domains (DNS-Rebinding) nicht."""
+    name = (name or '').rstrip('.')
+    if not name:
+        return False
+    try:
+        ipaddress.ip_address(name)
+        return True
+    except ValueError:
+        pass
+    return '.' not in name or name == 'localhost' or name.endswith(LOCAL_SUFFIXES) or explicitly_allowed(name)
 
 
 def log(msg):
@@ -433,6 +466,37 @@ class Handler(BaseHTTPRequestHandler):
     def home(self):
         return is_home(self.client_address[0])
 
+    def deny(self, code, text):
+        body = text.encode('utf-8')
+        self.send_response(code)
+        self.send_header('Content-Type', 'text/plain; charset=utf-8')
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def host_ok(self):
+        """Nur unter bekannten Hostnamen antworten (DNS-Rebinding)"""
+        if host_allowed(_hostname(self.headers.get('Host', ''))):
+            return True
+        self.deny(403, 'Kontor antwortet unter diesem Hostnamen nicht. Für eigene Namen (z. B. hinter einem '
+                       'Reverse Proxy) den Namen in der Variable ALLOWED_HOSTS eintragen.')
+        return False
+
+    def same_origin(self, json_only):
+        """Änderungen nur von Kontor selbst, nicht von fremden Webseiten (CSRF)"""
+        site = (self.headers.get('Sec-Fetch-Site') or '').lower()
+        origin = self.headers.get('Origin') or self.headers.get('Referer') or ''
+        host = (self.headers.get('Host') or '').strip().lower()
+        ok = site not in ('cross-site', 'same-site')
+        if ok and origin:
+            o = urlparse(origin)
+            ok = origin != 'null' and bool(o.netloc) and (o.netloc.lower() == host or explicitly_allowed(_hostname(o.netloc)))
+        if ok and json_only:
+            ok = (self.headers.get('Content-Type') or '').split(';')[0].strip().lower() == 'application/json'
+        if not ok:
+            self.send_json(403, {'error': 'Anfrage abgelehnt: Sie kam nicht von Kontor selbst.'})
+        return ok
+
     def mode(self):
         """full / read / off für diese Anfrage"""
         return 'full' if self.home() else ACCESS['remote']
@@ -506,6 +570,8 @@ class Handler(BaseHTTPRequestHandler):
     # --- Routen ---
     def do_GET(self):
         path = urlparse(self.path).path
+        if path != '/api/health' and not self.host_ok():
+            return
         if path == '/api/health':
             # ohne Anmeldung, damit der Docker-Healthcheck funktioniert; verrät nichts über die Daten
             return self.send_json(200, {'ok': True, 'version': VERSION, 'fints': fints_session.available(),
@@ -537,10 +603,14 @@ class Handler(BaseHTTPRequestHandler):
     # --- Eingangsordner und Archiv ---
     def send_file(self, name, data, download):
         ctype = mimetypes.guess_type(name)[0] or 'application/octet-stream'
+        if ctype not in INLINE_TYPES:
+            ctype, download = 'application/octet-stream', True
         self.send_response(200)
         self.send_header('Content-Type', ctype)
         self.send_header('Content-Length', str(len(data)))
         self.send_header('Cache-Control', 'no-store')
+        if ctype.startswith('image/'):
+            self.send_header('Content-Security-Policy', "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; sandbox")
         self.send_header('Content-Disposition', f"{'attachment' if download else 'inline'}; filename*=UTF-8''{quote(name)}")
         self.end_headers()
         self.wfile.write(data)
@@ -587,7 +657,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_PUT(self):
         path = urlparse(self.path).path
-        if not self.authorized() or self.read_only(path):
+        if not self.host_ok() or not self.same_origin(False) or not self.authorized() or self.read_only(path):
             return
         if path == '/api/archive/upload':
             q = parse_qs(urlparse(self.path).query)
@@ -619,7 +689,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = urlparse(self.path).path
-        if not self.authorized() or self.read_only(path):
+        if not self.host_ok() or not self.same_origin(True) or not self.authorized() or self.read_only(path):
             return
         try:
             body = self.read_json()

@@ -128,6 +128,13 @@ PDFs müssen echten Text enthalten. Eingescannte Auszüge ohne Texterkennung lan
   `appdata/kontor/access.json`, ändern lässt es sich nur aus dem Heimnetz.
 - Zwischen Browser und Server läuft die PIN unverschlüsselt über HTTP, solange kein HTTPS davor sitzt.
   Im eigenen Netz ist das vertretbar; mit einem Reverse Proxy (z. B. Nginx Proxy Manager) und HTTPS ist es besser.
+- **Schutz vor fremden Webseiten:** Kontor nimmt Änderungen nur von seiner eigenen Oberfläche an. Eine andere Webseite,
+  die nebenbei im Browser offen ist, kann keine Befehle an Kontor schicken. Außerdem antwortet Kontor nur unter
+  IP-Adressen, Namen ohne Punkt (z. B. `tower`) und lokalen Namen (`.local`, `.lan`, `.home.arpa`, `.fritz.box`).
+  Läuft Kontor unter einem eigenen Domainnamen, etwa hinter einem Reverse Proxy, diesen Namen in der Variable
+  `ALLOWED_HOSTS` eintragen (kommagetrennt, `.example.org` erlaubt alle Namen darunter).
+- **Belege:** PDFs und Bilder zeigt der Browser direkt an. Andere Dateien, etwa HTML oder SVG, gibt Kontor nur als
+  Download heraus, damit darin versteckte Skripte nicht unter der Adresse von Kontor laufen.
 
 ## Profile (mehrere Haushalte)
 

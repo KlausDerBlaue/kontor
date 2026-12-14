@@ -4134,6 +4134,16 @@ async function attachReceipt(txId, file) {
   t.files = (t.files || []).concat(Object.assign({ id, name: file.name, size: file.size, type: file.type || '', added: new Date().toISOString() }, srv ? { srv } : {}));
   return id;
 }
+/* Dateien aus dem Browser-Speicher öffnen. blob:-Adressen laufen unter der Adresse von Kontor: HTML oder SVG darin
+   könnten mit Skripten alle Daten lesen. Deshalb nur PDF und normale Bilder anzeigen, alles andere herunterladen. */
+const INLINE_OK = /^(application\/pdf|image\/(png|jpeg|gif|webp|bmp))$/i;
+function openBlob(blob, name, download) {
+  const safe = !download && INLINE_OK.test(blob.type || '');
+  const url = URL.createObjectURL(safe ? blob : new Blob([blob], { type: 'application/octet-stream' }));
+  if (safe) window.open(url, '_blank');
+  else { const a = document.createElement('a'); a.href = url; a.download = name || 'datei'; document.body.appendChild(a); a.click(); a.remove(); }
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
+}
 async function openReceipt(txId, fid, download) {
   const t = DB.tx.find(x => x.id === txId), f = t && (t.files || []).find(x => x.id === fid); if (!f) return;
   if (f.srv) {
@@ -4143,7 +4153,7 @@ async function openReceipt(txId, fid, download) {
   }
   const blob = await Files.get(fid);
   if (!blob) return toast('Der Beleg wurde in diesem Browser nicht gefunden.');
-  const url = URL.createObjectURL(blob); window.open(url, '_blank'); setTimeout(() => URL.revokeObjectURL(url), 60000);
+  openBlob(blob, f.name, download);
 }
 async function removeReceipt(txId, fid) {
   const t = DB.tx.find(x => x.id === txId), f = t && (t.files || []).find(x => x.id === fid); if (!f) return;
@@ -4269,10 +4279,7 @@ async function openStatement(id, download) {
   }
   const blob = await Files.get(id);
   if (!blob) return toast('Die Datei wurde in diesem Browser nicht gefunden.');
-  const url = URL.createObjectURL(blob);
-  if (download) { const a = document.createElement('a'); a.href = url; a.download = s.name; document.body.appendChild(a); a.click(); a.remove(); }
-  else window.open(url, '_blank');
-  setTimeout(() => URL.revokeObjectURL(url), 60000);
+  openBlob(blob, s.name, download);
 }
 function statementsPanel() {
   const list = DB.statements || [], pend = UI.stmtFiles;
