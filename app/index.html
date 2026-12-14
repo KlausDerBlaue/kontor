@@ -2851,7 +2851,7 @@ const CSV_GUESS = {
   date: /^(buchungstag|buchungsdatum|buchung|datum|date|transaktionsdatum)$/i,
   amount: /^(betrag|umsatz|betrag \(eur\)|betrag \(€\)|betrag in eur|amount|umsatz in eur)$/i,
   debit: /^(soll|belastung|ausgang|abgang)/i, credit: /^(haben|gutschrift|eingang|zugang)/i,
-  sh: /^(soll\/haben|s\/h|kennzeichen)$/i,
+  sh: /^(soll[\s\/-]+haben|s\/h|kennzeichen$)/i,
   payee: /(empfänger|auftraggeber|begünstigter|beguenstigter|zahlungspflichtiger|zahlungsempfänger|name|gegenkonto.*name)/i,
   memo: /(verwendungszweck|vorgang\/verwendungszweck|beschreibung|zweck)/i,
   memo2: /^(buchungstext|umsatzart|vorgang|transaktionstyp)$/i,
@@ -2892,7 +2892,8 @@ function findHeader(rows) {
 }
 function guessMap(head) {
   const m = {}, used = new Set();
-  for (const f of ['date', 'amount', 'debit', 'credit', 'sh', 'balance', 'memo2', 'payee', 'memo']) {
+  // Kennzeichen vor Soll: sonst gilt „Soll/Haben“ als Spalte mit Soll-Beträgen
+  for (const f of ['date', 'amount', 'sh', 'debit', 'credit', 'balance', 'memo2', 'payee', 'memo']) {
     const i = f === 'payee' ? payeeCol(head, used) : head.findIndex((h, k) => !used.has(k) && CSV_GUESS[f].test(h));
     if (i >= 0) { m[f] = i; used.add(i); }
   }
@@ -2909,8 +2910,10 @@ function payeeCol(head, used = new Set()) {
   if (i < 0) i = head.findIndex((h, k) => ok(k) && CSV_GUESS.payee.test(h));
   return i;
 }
-/* Gemerkte Zuordnung aus älteren Versionen: zeigt „Empfänger“ auf die Spalte des eigenen Kontos, nimm die richtige. */
+/* Gemerkte Zuordnung aus älteren Versionen: zeigt „Empfänger“ auf die Spalte des eigenen Kontos, nimm die richtige.
+   Zeigt „Soll“ auf die Spalte mit dem Soll/Haben-Kennzeichen, ist das Kennzeichen gemeint. */
 function fixSavedMap(head, map) {
+  if (map.debit != null && CSV_GUESS.sh.test(head[map.debit] || '')) { if (map.sh == null) map.sh = map.debit; delete map.debit; }
   if (map.payee != null && OWN_ACCT_COL.test(head[map.payee] || '')) {
     const used = new Set(Object.entries(map).filter(([f]) => f !== 'payee').map(([, i]) => i));
     const i = payeeCol(head, used); if (i >= 0) map.payee = i; else delete map.payee;
