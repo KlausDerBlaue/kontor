@@ -1131,13 +1131,15 @@ function dedupeTransfers(d) {
   }
   return n;
 }
+/* Erzeugte oder von Hand angelegte Gegenbuchung? Echte (importierte) Buchungen gehören der Bank und werden nicht angepasst. */
+const isOwnCounterpart = (t, o) => o.gen === t.id || (!o.imp && String(o.key || '').startsWith('m'));
 /* Löst die Verknüpfung. Erzeugte oder von Hand angelegte Gegenbuchungen verschwinden,
    echte (importierte) Buchungen im anderen Konto bleiben und stehen danach ohne Kategorie da. */
 function unlinkCounterpart(t) {
   const o = t.link ? DB.tx.find(x => x.id === t.link) : null;
   delete t.link; if (!o) return null;
   delete o.link;
-  if (o.gen === t.id || (!o.imp && String(o.key || '').startsWith('m'))) { DB.tx = DB.tx.filter(x => x !== o); return 'deleted'; }
+  if (isOwnCounterpart(t, o)) { DB.tx = DB.tx.filter(x => x !== o); return 'deleted'; }
   o.transfer = null; o.category = ''; return o;
 }
 /* Buchung zur Umbuchung machen: vorhandenes Gegenstück verknüpfen oder Gegenbuchung anlegen.
@@ -1663,8 +1665,12 @@ function saveTx() {
   }
   const sign = e.kind === 'out' || e.kind === 'tout' ? -1 : 1, amount = sign * e.amount;
   let t = e.id ? DB.tx.find(x => x.id === e.id) : null;
+  const old = t && t.link ? DB.tx.find(x => x.id === t.link) : null, oldReal = !!old && !isOwnCounterpart(t, old);
+  const stays = !!old && tr && e.other !== e.acct && e.other === old.acct;   // Gegenkonto unverändert
+  if (oldReal && stays && amount !== t.amount && amount !== -old.amount)
+    return toast(`Die Gegenbuchung in „${old.acct}“ stammt aus einem Import und lautet auf ${money(old.amount)}. Der Betrag lässt sich nur ändern, wenn du auch die Art oder das Gegenkonto änderst.`);
   if (!t) { t = { id: ++DB.seq, imp: null, number: '', cleared: '' }; t.key = 'm' + t.id; DB.tx.push(t); }
-  const prevCat = t.category;
+  const prevCat = t.category, prevTags = t.tags || [];
   Object.assign(t, {
     acct: e.acct, date: e.date, amount, memo: e.memo, tags: e.tags,
     payee: tr ? (t.payee || '') : e.payee,
@@ -1675,15 +1681,30 @@ function saveTx() {
       return { category: m ? '' : s.category, transfer: m ? m[1] : null, cls: '', memo: s.memo, amount: sign * s.amount };
     }) : []
   });
-  const old = t.link ? DB.tx.find(x => x.id === t.link) : null;
-  if (tr && e.other !== e.acct) {
-    const o = old || (() => { const n = { id: ++DB.seq, imp: null, number: '', cleared: '' }; n.key = 'm' + n.id; DB.tx.push(n); return n; })();
-    Object.assign(o, { acct: e.other, date: e.date, amount: -amount, payee: t.payee, memo: t.memo, category: '', transfer: e.acct, splits: [], tags: e.tags.slice(), link: t.id });
-    t.link = o.id;
-  } else if (old) { DB.tx = DB.tx.filter(x => x !== old); delete t.link; }
+  let note = '';
+  if (oldReal && stays) {
+    // Echte Gegenbuchung: Datum, Text und Betrag bleiben, nur die Zuordnung und geänderte Tags ziehen mit
+    old.transfer = e.acct;
+    old.tags = [...new Set((old.tags || []).filter(g => !prevTags.includes(g) || t.tags.includes(g)).concat(t.tags.filter(g => !prevTags.includes(g))))];
+  } else {
+    if (old && (oldReal || !tr || e.other === e.acct)) {
+      const freed = unlinkCounterpart(t);
+      note = freed === 'deleted' ? ' Die Gegenbuchung wurde entfernt.' : ` Die bisherige Gegenbuchung in „${freed.acct}“ steht jetzt ohne Kategorie da.`;
+    }
+    if (tr && e.other !== e.acct) {
+      if (e.id && !t.link) {
+        const r = linkTransfer(t, e.other);
+        note += r.linked ? ` Mit der Buchung vom ${dDE(r.date)} in „${e.other}“ verknüpft.` : ` Die Gegenbuchung in „${e.other}“ wurde angelegt.`;
+      } else {
+        const o = old || (() => { const n = { id: ++DB.seq, imp: null, number: '', cleared: '' }; n.key = 'm' + n.id; DB.tx.push(n); return n; })();
+        Object.assign(o, { acct: e.other, date: e.date, amount: -amount, payee: t.payee, memo: t.memo, category: '', transfer: e.acct, splits: [], tags: e.tags.slice(), link: t.id });
+        t.link = o.id; note = old ? ' Die Gegenbuchung wurde mit angepasst.' : ' Die Gegenbuchung wurde angelegt.';
+      }
+    }
+  }
   if (t.category !== prevCat || tr || e.splitOn) delete t.byRule;
   let ruled = null;
-  if (!tr && !e.splitOn && !t.category) { const r = ruleFor(t); if (r) { applyRuleTo(r, t); ruled = r; } }
+  if (!tr && !e.splitOn && !t.category) { const r = ruleFor(t); if (r) { applyRuleTo(r, t); ruled = r; if (t.link) note = ''; } }
   for (const g of t.tags) if (!DB.tags.includes(g)) DB.tags.push(g);
   for (const c of [t.category, ...t.splits.map(s => s.category)]) if (c && !DB.categories[c]) DB.categories[c] = { name: c, income: amount > 0, desc: '' };
   DB.tags.sort((a, b) => a.localeCompare(b, 'de'));
@@ -1691,7 +1712,7 @@ function saveTx() {
   const wasNew = !e.id;
   $('#payeelist').innerHTML = '';
   save(); closeDialog(); render();
-  toast((wasNew ? 'Buchung angelegt.' : 'Buchung gespeichert.') + (old || t.link ? ' Die Gegenbuchung wurde mit angepasst.' : '') + (ruled ? ` Per Regel zugeordnet: ${ruleAction(ruled)}.` : ''), null, ruled ? 8000 : 5000);
+  toast((wasNew ? 'Buchung angelegt.' : 'Buchung gespeichert.') + note + (ruled ? ` Per Regel zugeordnet: ${ruleAction(ruled)}.` : ''), null, ruled ? 8000 : 5000);
 }
 function deleteTx(id) {
   const t = DB.tx.find(x => x.id === id); if (!t) return;
