@@ -2928,6 +2928,20 @@ function parseDateAny(s) {
   if (m) { let y = +m[3]; if (y < 100) y += y < 70 ? 2000 : 1900; return `${y}-${m[2].padStart(2, '0')}-${m[1].padStart(2, '0')}`; }
   return null;
 }
+/* Welche Zeilen (key, date, amount) gibt es in diesem Konto schon? Erst zählen die schon importierten Zeilen (gleicher
+   Schlüssel): ihre Buchung ist vergeben und macht keine weitere Zeile zum Duplikat. Danach bekommt jede übrige Buchung
+   höchstens eine Zeile mit gleichem Betrag, die zeitlich nächste zuerst, höchstens 3 Tage auseinander. */
+function matchExisting(acct, rows) {
+  const keys = new Set(DB.tx.map(t => t.key)), known = new Set(rows.map(r => r.key).filter(k => keys.has(k)));
+  const free = new Map(), similar = new Map();
+  for (const t of DB.tx) if (t.acct === acct && !known.has(t.key)) { if (!free.has(t.amount)) free.set(t.amount, []); free.get(t.amount).push(t); }
+  for (let d = 0; d <= 3; d++) for (const r of rows) {
+    if (known.has(r.key) || similar.has(r)) continue;
+    const pool = free.get(r.amount) || [], i = pool.findIndex(t => Math.abs(daysBetween(t.date, r.date)) === d);
+    if (i >= 0) similar.set(r, pool.splice(i, 1)[0]);
+  }
+  return { known, similar };
+}
 function csvAmount(s) { return QIF.amount(String(s || '').replace(/[−–]/g, '-').replace(/\s*(EUR|€)\s*$/i, '')); }
 function csvTx(st) {
   const head = st.rows[st.headerIdx] || [], data = st.rows.slice(st.headerIdx + 1), m = st.map, out = [], errors = [], summary = [];
@@ -2959,13 +2973,16 @@ function csvTx(st) {
   });
   // Duplikate: gleiches Konto, gleicher Betrag, Datum höchstens 3 Tage auseinander.
   // Im Ersetzen-Modus ist die Datei maßgeblich, dann gibt es keine Duplikate.
-  const existing = st.replace ? [] : DB.tx.filter(t => t.acct === st.acct), used = new Set(), keys = new Set(st.replace ? [] : DB.tx.map(t => t.key)), occ = {};
-  for (const t of out.slice().sort((a, b) => a.date.localeCompare(b.date))) {
+  const occ = {}, sorted = out.slice().sort((a, b) => a.date.localeCompare(b.date));
+  for (const t of sorted) {
     const base = ['csv', st.acct, t.date, t.amount, t.payee, t.memo].join('|');
     occ[base] = (occ[base] || 0) + 1; t.key = base + '#' + occ[base];
-    if (keys.has(t.key)) { t.dup = 'schon importiert'; continue; }
-    const hit = existing.find(x => !used.has(x.id) && x.amount === t.amount && Math.abs(daysBetween(x.date, t.date)) <= 3);
-    if (hit) { used.add(hit.id); t.dupId = hit.id; t.dup = hit.gen ? `Gegenbuchung vom ${dDE(hit.date)} wird durch diese Buchung ersetzt` : `ähnlich ${dDE(hit.date)} ${displayPayee(hit).slice(0, 30)}`; }
+  }
+  const { known, similar } = st.replace ? { known: new Set(), similar: new Map() } : matchExisting(st.acct, sorted);
+  for (const t of sorted) {
+    if (known.has(t.key)) { t.dup = 'schon importiert'; continue; }
+    const hit = similar.get(t);
+    if (hit) { t.dupId = hit.id; t.dup = hit.gen ? `Gegenbuchung vom ${dDE(hit.date)} wird durch diese Buchung ersetzt` : `ähnlich ${dDE(hit.date)} ${displayPayee(hit).slice(0, 30)}`; }
   }
   return { head, tx: out, errors, summary };
 }
@@ -3740,18 +3757,18 @@ function fintsAcctFor(acc) {
 }
 /* Welche abgerufenen Umsätze sind neu? Gleiche Regeln wie beim CSV-Import. */
 function fetchedPlan(acct, rows) {
-  const existing = DB.tx.filter(t => t.acct === acct), keys = new Set(DB.tx.map(t => t.key)), used = new Set(), occ = {}, out = [];
+  const occ = {}, out = [];
   for (const r of rows.slice().sort((a, b) => a.date.localeCompare(b.date))) {
     if (r.amount == null || !r.date) continue;
     const base = ['fints', acct, r.date, r.amount, r.ref || `${r.payee}|${r.memo}`].join('|');
     occ[base] = (occ[base] || 0) + 1;
-    const x = Object.assign({}, r, { key: base + '#' + occ[base] });
-    if (keys.has(x.key)) x.dup = 'known';
-    else {
-      const hit = existing.find(t => !used.has(t.id) && t.amount === r.amount && Math.abs(daysBetween(t.date, r.date)) <= 3);
-      if (hit) { used.add(hit.id); x.dup = hit.gen ? 'gen' : 'similar'; x.hit = hit.id; }
-    }
-    out.push(x);
+    out.push(Object.assign({}, r, { key: base + '#' + occ[base] }));
+  }
+  const { known, similar } = matchExisting(acct, out);
+  for (const x of out) {
+    const hit = similar.get(x);
+    if (known.has(x.key)) x.dup = 'known';
+    else if (hit) { x.dup = hit.gen ? 'gen' : 'similar'; x.hit = hit.id; }
   }
   return out;
 }
