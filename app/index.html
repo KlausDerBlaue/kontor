@@ -454,6 +454,8 @@ function linkify(s) {
 const EUR = new Intl.NumberFormat('de-DE', { style: 'currency', currency: 'EUR' });
 const money = c => EUR.format((c || 0) / 100);
 const moneyCls = c => c < 0 ? 'neg' : c > 0 ? 'pos' : '';
+/* Jahr, Monat, Tag als „JJJJ-MM-TT“, wenn es den Tag gibt, sonst null */
+const isoDate = (y, m, d) => y > 0 && m >= 1 && m <= 12 && d >= 1 && d <= new Date(Date.UTC(y, m, 0)).getUTCDate() ? `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}` : null;
 const dDE = d => d ? d.slice(8, 10) + '.' + d.slice(5, 7) + '.' + d.slice(0, 4) : '';
 const TODAY = new Date().toISOString().slice(0, 10);
 const MONTHS = ['Jan', 'Feb', 'Mär', 'Apr', 'Mai', 'Jun', 'Jul', 'Aug', 'Sep', 'Okt', 'Nov', 'Dez'];
@@ -1267,12 +1269,14 @@ const QIF = {
   amount(s) {
     s = String(s ?? '').trim().replace(/[\s€]/g, '');
     if (!s) return 0;
+    // Minus hinten, wie in manchen Bankexporten: „12,50-“. Nicht bei „12,-“ (glatte zwölf Euro).
+    const tail = /^[+]?[\d.,]*\d-$/.test(s); if (tail) s = s.slice(0, -1);
     const lc = s.lastIndexOf(','), ld = s.lastIndexOf('.');
-    if (lc < 0 && /^[-+]?\d{1,3}(\.\d{3})+$/.test(s)) s = s.replace(/\./g, ''); // „200.000“ = 200 000 (deutsche Tausenderpunkte)
+    if (lc < 0 && /^[-+]?[1-9]\d{0,2}(\.\d{3})+$/.test(s)) s = s.replace(/\./g, ''); // „200.000“ = 200 000 (deutsche Tausenderpunkte), „0.500“ nicht
     else s = lc > ld ? s.replace(/\./g, '').replace(',', '.') : s.replace(/,/g, '');
-    const v = Math.round(parseFloat(s) * 100);
+    const c = +(parseFloat(s) * 100).toFixed(6), v = Math.sign(c) * Math.round(Math.abs(c));   // 1,005 € wird 1,01 €, -1,115 € wird -1,12 €
     if (!isFinite(v)) throw new Error('Betrag nicht lesbar: ' + s);
-    return v;
+    return tail ? -v : v;
   },
   cat(L) {
     L = String(L ?? '').trim();
@@ -1282,7 +1286,7 @@ const QIF = {
     if (main.startsWith('[') && main.endsWith(']')) return { category: '', cls, transfer: main.slice(1, -1) };
     return { category: main, cls, transfer: null };
   },
-  parse(text) {
+  parse(text, wanted) {   // wanted: vom Nutzer gewählte Datumsreihenfolge ('DMY'/'MDY')
     const res = { option: null, accounts: [], categories: [], classes: [], tx: [], problems: [], skipped: {} };
     const TXSEC = /^(Bank|Cash|CCard|Oth\b.*)$/i;
     let section = null, acct = null, rec = {}, splits = [];
@@ -1331,18 +1335,31 @@ const QIF = {
       else if ((c === '$' || c === 'E') && splits.length) splits[splits.length - 1][c] = v;
       else rec[c] = v;
     });
-    // Datumsformat: Quicken schreibt meist Monat.Tag.Jahr (!Option:MDY)
+    // Datumsformat: ohne !Option entscheiden die Daten selbst. Passt nur eine Reihenfolge zu allen Daten, gilt sie.
+    // Passen beide (alle Tage bis 12), gilt Tag.Monat bei Punkten (deutscher Export) und Monat/Tag sonst (Quicken US).
     const parts = res.tx.map(t => (t.rawDate.match(/(\d+)\D+(\d+)\D+(\d+)/) || []).slice(1).map(Number));
-    let order = res.option;
-    if (!order) { order = parts.some(p => p[0] > 12) ? 'DMY' : 'MDY'; res.guessed = true; }
+    const ymd = (p, order) => { let [a, b, y] = p; const [m, d] = order === 'MDY' ? [a, b] : [b, a]; if (y < 100) y += y < 50 ? 2000 : 1900; return isoDate(y, m, d); };
+    let order = wanted || res.option;
+    if (wanted) { res.guessed = true; res.chosen = true; }   // weiter umschaltbar
+    else if (!order) {
+      // Vorgabe nach Trennzeichen: Punkt = Tag.Monat (deutsch), sonst Monat/Tag (Quicken US).
+      // Punkt: Monat zuerst nur, wenn mindestens zwei Daten nur so gültig sind und keines dagegen spricht (oder klar in der Minderheit
+      // ist), ein einzelner Tippfehler kippt die Datei nicht. Sonst: Tag zuerst, sobald mehr Daten nur so gültig sind als umgekehrt.
+      const only = (a, b) => parts.filter(p => p.length === 3 && ymd(p, a) && !ymd(p, b)).length;
+      const pref = /^\s*\d+\s*\./.test((res.tx[0] || {}).rawDate || '') ? 'DMY' : 'MDY', other = pref === 'DMY' ? 'MDY' : 'DMY';
+      const np = only(pref, other), no = only(other, pref), valid = parts.some(p => p.length === 3 && ymd(p, pref));
+      order = (pref === 'DMY' ? (no >= 2 && np === 0) || no > np + 2 || (no > 0 && !valid) : no > np) ? other : pref;
+      // Sicher nur, wenn ein Datum allein in der gewählten Reihenfolge gültig ist und keines allein in der anderen
+      const alt = order === 'DMY' ? 'MDY' : 'DMY';
+      res.guessed = true; res.ambiguous = !(only(order, alt) > 0 && only(alt, order) === 0);
+    }
     res.order = order;
     res.tx.forEach((t, i) => {
       const p = parts[i];
       if (p.length < 3) { res.problems.push(`Zeile ${t.line}: Datum nicht lesbar (${t.rawDate})`); return; }
-      let [a, b, y] = p; const [m, d] = order === 'MDY' ? [a, b] : [b, a];
-      if (y < 100) y += y < 50 ? 2000 : 1900;
-      if (m < 1 || m > 12 || d < 1 || d > 31) { res.problems.push(`Zeile ${t.line}: ungültiges Datum (${t.rawDate})`); return; }
-      t.date = `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+      const iso = ymd(p, order);
+      if (!iso) { res.problems.push(`Zeile ${t.line}: ungültiges Datum (${t.rawDate})`); return; }
+      t.date = iso;
     });
     res.tx = res.tx.filter(t => t.date);
     return res;
@@ -2990,13 +3007,26 @@ function fixSavedMap(head, map) {
   }
   return map;
 }
-function parseDateAny(s) {
+/* Datum aus einer Datei: ISO oder Tag.Monat.Jahr, mit order 'MDY' Monat/Tag/Jahr (englischer PayPal-Export).
+   Unmögliche Daten wie der 31.02. ergeben null. */
+function parseDateAny(s, order = 'DMY') {
   s = (s || '').trim();
   let m = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
-  if (m) return `${m[1]}-${m[2].padStart(2, '0')}-${m[3].padStart(2, '0')}`;
+  if (m) return isoDate(+m[1], +m[2], +m[3]);
   m = s.match(/^(\d{1,2})[./](\d{1,2})[./](\d{2,4})/);
-  if (m) { let y = +m[3]; if (y < 100) y += y < 70 ? 2000 : 1900; return `${y}-${m[2].padStart(2, '0')}-${m[1].padStart(2, '0')}`; }
+  if (m) { let y = +m[3]; if (y < 100) y += y < 70 ? 2000 : 1900; return order === 'MDY' ? isoDate(y, +m[1], +m[2]) : isoDate(y, +m[2], +m[1]); }
   return null;
+}
+/* Reihenfolge der Datumsspalte einer Datei. Eindeutig ist eine Zahl über 12 an zweiter und keine an erster Stelle (Monat zuerst)
+   bzw. umgekehrt; bei Punkten (deutsch) braucht es dafür zwei solche Daten, sonst ist es ein Tippfehler und wird gemeldet.
+   Sonst Tag zuerst wie bisher, auch bei „/“ (britische Exporte). Ausnahme: PayPal-Export mit „/“ und US-Zeitzone
+   (zone, z. B. PST), dort schreibt PayPal den Monat zuerst. Eine Spanne oder Sortierung entscheidet bewusst nicht: Buchungen
+   am festen Tag im Monat (Miete am 1.) sähen sonst wie Monat zuerst aus. */
+function dateOrder(values, zone) {
+  let first = 0, second = 0, dots = false;
+  for (const v of values) { const m = String(v || '').trim().match(/^(\d{1,2})([./])(\d{1,2})[./]\d{2,4}/); if (m) { if (m[2] === '.') dots = true; if (+m[1] > 12) first++; if (+m[3] > 12) second++; } }
+  if (first || second) return !first && second >= (dots ? 2 : 1) ? 'MDY' : 'DMY';
+  return !dots && /^(P|E|C|M|AK|H)[SD]T$/i.test(String(zone || '').trim()) ? 'MDY' : 'DMY';
 }
 /* Welche Zeilen (key, date, amount) gibt es in diesem Konto schon? Erst zählen die schon importierten Zeilen (gleicher
    Schlüssel): ihre Buchung ist vergeben und macht keine weitere Zeile zum Duplikat. Danach bekommt jede übrige Buchung
@@ -3015,11 +3045,12 @@ function matchExisting(acct, rows) {
 function csvAmount(s) { return QIF.amount(String(s || '').replace(/[−–]/g, '-').replace(/\s*(EUR|€)\s*$/i, '')); }
 function csvTx(st) {
   const head = st.rows[st.headerIdx] || [], data = st.rows.slice(st.headerIdx + 1), m = st.map, out = [], errors = [], summary = [];
+  const order = m.date !== undefined ? dateOrder(data.map(r => r[m.date])) : 'DMY';
   // Kontostand-Zeilen vor und nach der Tabelle (z. B. Postbank: „Letzter Kontostand“, „Kontostand;15.11.2026;;;1.138,61“)
   const sumLine = r => {
     if (!/^(letzter |alter |neuer )?(kontostand|saldo)|^(anfangs|end|schluss)saldo/i.test(r[0] || '')) return false;
     let amount = null, date = null;
-    for (const c of r.slice(1)) { if (!date && parseDateAny(c)) date = parseDateAny(c); else if (c && /^[-+−]?[\d.]+(,\d+)?$/.test(c)) { try { amount = csvAmount(c); } catch (e) { } } }
+    for (const c of r.slice(1)) { if (!date && parseDateAny(c, order)) date = parseDateAny(c, order); else if (c && /^[-+−]?[\d.]+(,\d+)?-?$/.test(c) && !/^\d{1,2}\.\d{1,2}\.\d{2,4}$/.test(c)) { try { amount = csvAmount(c); } catch (e) { } } }
     if (amount != null) summary.push({ label: r[0], date, amount, start: /^(letzter|alter|anfangs)/i.test(r[0]) });
     return true;
   };
@@ -3028,7 +3059,7 @@ function csvTx(st) {
     if (r.length < 2) return;
     if (sumLine(r)) return;
     const line = st.headerIdx + k + 2;
-    const date = m.date !== undefined ? parseDateAny(r[m.date]) : null;
+    const date = m.date !== undefined ? parseDateAny(r[m.date], order) : null;
     if (!date) { if (r.filter(Boolean).length > 2) errors.push(`Zeile ${line}: Datum fehlt oder unlesbar`); return; }
     let amount;
     try {
@@ -3483,9 +3514,10 @@ function ppInit(st) {
 /* Zeilen der Datei: nur abgeschlossene Euro-Buchungen, die das Guthaben ändern */
 function ppRows(st) {
   const c = ppCols(st.rows[st.headerIdx]), get = (r, k) => c[k] >= 0 ? String(r[c[k]] || '').replace(/\s+/g, ' ').trim() : '';
-  const all = [], errors = [];
+  const body = st.rows.slice(st.headerIdx + 1), zi = (st.rows[st.headerIdx] || []).findIndex(h => /^(time ?zone|zeitzone)$/i.test(String(h || '').trim()));
+  const all = [], errors = [], order = dateOrder(body.map(r => get(r, 'date')), zi >= 0 ? (body.map(r => r[zi]).find(z => String(z || '').trim()) || '') : '');
   st.rows.slice(st.headerIdx + 1).forEach((r, k) => {
-    const date = parseDateAny(get(r, 'date')); if (!date) return;
+    const date = parseDateAny(get(r, 'date'), order); if (!date) { if (get(r, 'date')) errors.push(`Zeile ${st.headerIdx + k + 2}: Datum nicht lesbar (${get(r, 'date')})`); return; }
     let net; try { net = csvAmount(get(r, 'net') || get(r, 'gross')); } catch (e) { errors.push(`Zeile ${st.headerIdx + k + 2}: Betrag nicht lesbar`); return; }
     all.push({ date, time: get(r, 'time'), name: get(r, 'name'), type: get(r, 'type'), status: get(r, 'status'), cur: get(r, 'cur').toUpperCase() || 'EUR',
       net, code: get(r, 'code'), ref: get(r, 'ref'), item: get(r, 'item'), subject: get(r, 'subject'), note: get(r, 'note'), inv: get(r, 'inv'),
@@ -5615,7 +5647,7 @@ Views.import = () => {
           ${allAccts.map(a => `<option value="${esc(a)}" ${r.xmap[name] === a ? 'selected' : ''}>${esc(a)}</option>`).join('')}</select></td></tr>`).join('')}</tbody></table></div></div>` : '';
     preview = `<div class="panel">
       <div class="row spread"><h2>Vorschau: ${esc(p.file)}</h2><span class="chip ${r.problems.length ? 'warn' : 'ok'}">${r.problems.length ? r.problems.length + ' Probleme' : 'Keine Fehler'}</span></div>
-      <p class="muted">${r.accounts.length} Konten, ${r.categories.length} Kategorien, ${r.classes.length} Klassen, ${r.tx.length} Buchungen. Datumsformat ${r.order === 'MDY' ? 'Monat.Tag.Jahr' : 'Tag.Monat.Jahr'}${r.guessed ? ' (erkannt)' : ' (laut Datei)'}.</p>
+      <p class="muted">${r.accounts.length} Konten, ${r.categories.length} Kategorien, ${r.classes.length} Klassen, ${r.tx.length} Buchungen. Datumsformat ${r.order === 'MDY' ? 'Monat.Tag.Jahr' : 'Tag.Monat.Jahr'}${r.chosen ? ' (von dir gewählt)' : r.ambiguous ? ' (vermutet, bitte an einem Datum prüfen)' : r.guessed ? ' (erkannt)' : ' (laut Datei)'}.${r.guessed ? ' <button type="button" class="linkish" id="imp-swap">Tag und Monat tauschen</button>' : ''}</p>
       ${targetSel}${xmapSel}
       <div class="table-wrap"><table><thead><tr><th>Konto</th><th>Typ</th><th class="r">Buchungen</th><th class="r">Neu</th><th>Zeitraum</th><th class="r">Summe</th></tr></thead><tbody>
       ${r.accounts.map(a => { const x = per[a.name]; return `<tr><td>${esc(a.name)}${DB.accounts[a.name] ? ' <span class="chip">vorhanden</span>' : ''}</td><td>${esc(acctType(a.type))}</td><td class="r num">${x ? x.n : 0}${x && x.splits ? `<span class="sub">${x.splits} Splits</span>` : ''}</td><td class="r num">${x ? x.n - x.dup : 0}</td><td class="num">${x ? dDE(x.min) + ' – ' + dDE(x.max) : '–'}</td><td class="r num ${x ? moneyCls(x.sum) : ''}">${x ? money(x.sum) : '–'}</td></tr>`; }).join('')}
@@ -5804,14 +5836,16 @@ function readFiles(list) {
   else if (other.length) readFile(other[0]);
   if (other.length > (csvs.length ? 0 : 1)) toast('QIF-Dateien bitte einzeln importieren.');
 }
-function importText(text, fileName) {
+function importText(text, fileName, wanted) {
   if (!/^\s*!/.test(text)) { toast('Das sieht nicht nach einer QIF-Datei aus.'); return; }
-  const parsed = QIF.parse(text);
+  const parsed = QIF.parse(text, wanted);
   parsed.orphanCount = parsed.tx.filter(t => t.orphan).length;
   if (parsed.orphanCount) parsed.target = parsed.selfName || '';
   parsed.fileAccounts = parsed.accounts.slice();
+  const prev = wanted && UI.pending && UI.pending.parsed;   // Reihenfolge umgeschaltet: gewählte Konten behalten
+  if (prev) { if (prev.target !== undefined) parsed.target = prev.target; if (prev.xmap) parsed.xmap = prev.xmap; parsed.keepNear = prev.keepNear; }
   qifPrepare(parsed);
-  UI.pending = { file: fileName, parsed };
+  UI.pending = { file: fileName, parsed, text };
   location.hash === '#import' ? render() : (location.hash = 'import');
   return parsed;
 }
@@ -6461,6 +6495,7 @@ document.addEventListener('click', e => {
   else if (t.id === 'f-reset') { UI.f = NOFILTER(); render(); }
   else if (t.id === 'more') { UI.limit += 150; render(); }
   else if (t.id === 'imp-go') commitImport();
+  else if (t.id === 'imp-swap') { const p = UI.pending; if (p) importText(p.text, p.file, p.parsed.order === 'MDY' ? 'DMY' : 'MDY'); }
   else if (t.id === 'imp-cancel') { UI.pending = null; render(); }
   else if (t.dataset.undo) {
     const id = t.dataset.undo, before = DB.tx.length;
