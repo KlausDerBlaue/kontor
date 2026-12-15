@@ -455,7 +455,8 @@ const EUR = new Intl.NumberFormat('de-DE', { style: 'currency', currency: 'EUR' 
 const money = c => EUR.format((c || 0) / 100);
 const moneyCls = c => c < 0 ? 'neg' : c > 0 ? 'pos' : '';
 const dDE = d => d ? d.slice(8, 10) + '.' + d.slice(5, 7) + '.' + d.slice(0, 4) : '';
-const TODAY = new Date().toISOString().slice(0, 10);
+// Heute in Ortszeit (toISOString wäre UTC: in Deutschland bis 1 bzw. 2 Uhr nachts noch der Vortag)
+const TODAY = (d => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`)(new Date());
 const MONTHS = ['Jan', 'Feb', 'Mär', 'Apr', 'Mai', 'Jun', 'Jul', 'Aug', 'Sep', 'Okt', 'Nov', 'Dez'];
 const ACCT_TYPES = { 'Bank': 'Girokonto', 'CCard': 'Kreditkarte', 'Cash': 'Bargeld', 'Oth T': 'Tagesgeld', 'Save': 'Sparkonto', 'Pens': 'Rentenkonto', 'Oth A': 'Vermögen', 'Oth L': 'Verbindlichkeit', 'Oth D': 'Sonstiges', 'Port': 'Depot', 'Invst': 'Depot' };
 /* Gruppen nach Kontoart, in dieser Reihenfolge angezeigt */
@@ -2430,9 +2431,11 @@ function contractInfo(c) {
   if (c.endedAt) { i.status = c.endedAt <= TODAY ? 'ended' : 'cancelled'; return i; }
   i.status = 'active';
   if (c.start && c.termMonths > 0) {
-    let end = addMonths(c.start, c.termMonths), guard = 0;
-    while (back(end) < TODAY && guard++ < 600) end = addMonths(end, Math.max(1, c.renewMonths || 1));
-    i.termEnd = end; i.deadline = back(end);
+    // vom Beginn aus zählen, damit ein Ende am 31. nicht nach dem Februar auf den 28. rutscht
+    const renew = Math.max(1, c.renewMonths || 1);
+    let n = 0, end = addMonths(c.start, c.termMonths);
+    while (back(end) < TODAY && n < 600) end = addMonths(c.start, c.termMonths + ++n * renew);
+    i.termEnd = end; i.deadline = back(end); i.nextEnd = addMonths(c.start, c.termMonths + (n + 1) * renew);
   } else if (c.noticeValue > 0) {
     i.anytime = true;
     i.earliestEnd = c.noticeUnit === 'months' ? addMonths(TODAY, c.noticeValue) : addDays(TODAY, (c.noticeUnit === 'weeks' ? 7 : 1) * c.noticeValue);
@@ -2705,7 +2708,8 @@ function loanSchedule(l, sim = {}) {
   if (sim.once > 0) extras.push({ date: sim.onceDate && sim.onceDate > TODAY ? sim.onceDate : TODAY, amount: sim.once, sim: true });
   extras.sort((a, b) => a.date.localeCompare(b.date));
   const payment = sim.newRate > 0 ? sim.newRate : l.payment;
-  const rows = []; let bal = anchorBal, date = addMonths(anchorDate, per), guard = 0, neverEnds = false;
+  // Termine immer vom Anker aus zählen, nicht vom Vortermin: sonst wird aus dem 31. nach dem Februar dauerhaft der 28.
+  const rows = []; let bal = anchorBal, k = 1, date = addMonths(anchorDate, per), guard = 0, neverEnds = false;
   const takeExtras = upto => {
     while (extras.length && extras[0].date <= upto && bal > 0) {
       const e = extras.shift(), a = Math.min(e.amount, bal); bal -= a;
@@ -2729,7 +2733,7 @@ function loanSchedule(l, sim = {}) {
       const a = Math.min(sim.yearly, bal); bal -= a;
       rows.push({ date, interest: 0, principal: a, extra: true, sim: true, balance: bal });
     }
-    date = addMonths(date, per);
+    date = addMonths(anchorDate, per * ++k);
   }
   const regular = rows.filter(x => !x.extra);
   return { rows, anchorDate, anchorBal, neverEnds, end: regular.length ? regular[regular.length - 1].date : null };
@@ -5485,7 +5489,7 @@ Views.vertraege = () => {
       <div class="kpi"><div class="label">Fristen bald fällig</div><div class="value num ${alerts.length ? 'neg' : ''}">${alerts.length}</div></div>
     </div>
     ${alerts.length ? `<div class="panel notice-panel warnp"><h2>Kündigungsfristen</h2>
-      ${alerts.map(({ c, i }) => `<p><b>${esc(c.name)}</b>: kündigen bis <b>${dDE(i.deadline)}</b> (${i.daysLeft === 0 ? 'heute' : 'in ' + i.daysLeft + ' Tagen'}), sonst Verlängerung bis ${dDE(addMonths(i.termEnd, Math.max(1, c.renewMonths)))}.${c.note ? ` <span class="muted">${esc(c.note)}</span>` : ''}</p>`).join('')}</div>` : ''}
+      ${alerts.map(({ c, i }) => `<p><b>${esc(c.name)}</b>: kündigen bis <b>${dDE(i.deadline)}</b> (${i.daysLeft === 0 ? 'heute' : 'in ' + i.daysLeft + ' Tagen'}), sonst Verlängerung bis ${dDE(i.nextEnd)}.${c.note ? ` <span class="muted">${esc(c.note)}</span>` : ''}</p>`).join('')}</div>` : ''}
     <div class="panel"><div class="row spread"><h2>Verträge</h2>
         <div class="row">${ended.length ? `<label class="row"><input type="checkbox" id="co-showended" ${UI.coShowEnded === false ? '' : 'checked'}> <span>Ausgelaufene anzeigen (${ended.length})</span></label>` : ''}
           <div class="seg" role="group" aria-label="Beträge anzeigen"><button id="co-per-month" class="${year ? '' : 'on'}" aria-pressed="${!year}">pro Monat</button><button id="co-per-year" class="${year ? 'on' : ''}" aria-pressed="${year}">pro Jahr</button></div></div></div>
