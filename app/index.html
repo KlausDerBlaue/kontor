@@ -1097,11 +1097,11 @@ function ensureModel(d) {
   }
   // Abgleich: erzeugte Gegenbuchungen gegen echte Buchungen im selben Konto tauschen
   if (d.autoDedupe !== false && d.tx.some(x => x.gen)) {
-    const snap = JSON.stringify(d.tx), n = dedupeTransfers(d);
+    const snap = JSON.stringify(d.tx), mark = importMark(d), n = dedupeTransfers(d);
     if (n) {
       Store.save(d);
       setTimeout(() => toast(`${n} doppelte Umbuchungen abgeglichen: die echte Buchung ist jetzt mit der Gegenseite verknüpft, die erzeugte Kopie entfernt.`,
-        { label: 'Rückgängig', run: () => { DB.tx = JSON.parse(snap); DB.autoDedupe = false; save(); render(); toast('Rückgängig gemacht. Der automatische Abgleich ist ausgeschaltet.'); } }, 12000), 600);
+        { label: 'Rückgängig', run: () => { if (undoBlocked(mark)) return; DB.tx = JSON.parse(snap); DB.autoDedupe = false; save(); render(); toast('Rückgängig gemacht. Der automatische Abgleich ist ausgeschaltet.'); } }, 12000), 600);
     }
   }
   return d;
@@ -1210,7 +1210,7 @@ function linkTransfer(t, to) {
 function setTransfer(id, to) {
   const t = DB.tx.find(x => x.id === id); if (!t || to === t.acct) return;
   if ((t.transfer || '') === (to || '')) return;
-  const snap = JSON.stringify(DB.tx);
+  const snap = JSON.stringify(DB.tx), mark = importMark();
   const freed = unlinkCounterpart(t);
   const arrow = t.amount < 0 ? 'nach' : 'von';
   let msg;
@@ -1221,7 +1221,7 @@ function setTransfer(id, to) {
   }
   if (freed && freed !== 'deleted') msg += ` Die bisherige Gegenbuchung in „${freed.acct}“ steht jetzt ohne Kategorie da.`;
   save(); render();
-  toast(msg, { label: 'Rückgängig', run: () => { DB.tx = JSON.parse(snap); save(); render(); toast('Rückgängig gemacht.'); } }, 9000);
+  toast(msg, { label: 'Rückgängig', run: () => { if (undoBlocked(mark)) return; DB.tx = JSON.parse(snap); save(); render(); toast('Rückgängig gemacht.'); } }, 9000);
 }
 /* Hinweise für Buchungen ohne Kategorie, die nach Umbuchung aussehen:
    eigene IBAN oder Kontonummer im Text, ein passendes offenes Gegenstück in einem anderen Konto, oder ein Stichwort. */
@@ -1257,6 +1257,23 @@ function xferOptions(t, cur, placeholder) {
 }
 let DB = ensureModel(Store.load());
 const save = () => Store.save(DB);
+/* Rückgängig per Schnappschuss setzt den ganzen Stand zurück. Kam seither ein Import dazu (z. B. im Hintergrund aus dem
+   Eingangsordner, dessen Datei dann schon archiviert ist), ginge er mit verloren: dann nicht zurücksetzen. */
+function importMark(d = DB) {   // Importe und abgelegte Kontoauszüge (auch die aus dem Eingangsordner)
+  return (d.imports || []).map(i => i.id).join('|') + '#' + (d.statements || []).map(x => x.id).join('|');
+}
+function undoBlocked(mark, whole) {   // whole: setzt den ganzen Stand zurück, sonst nur DB.tx (Kontoauszüge bleiben dabei ohnehin)
+  const cur = importMark();
+  if (whole ? cur === mark : cur.split('#')[0] === String(mark).split('#')[0]) return false;
+  toast('Rückgängig geht nicht mehr: Inzwischen wurde etwas importiert, das sonst mit verloren ginge.', null, 8000);
+  return true;
+}
+/* Import per Knopf: Während er läuft (das Hochladen ins Archiv dauert), darf ein zweiter Klick nicht noch einmal importieren */
+function guardedImport(btn, fn) {
+  if (UI.importBusy) return toast('Der Import läuft noch, die Datei wird gerade abgelegt.');
+  UI.importBusy = true; btn.disabled = true;
+  return Promise.resolve().then(() => fn()).finally(() => { UI.importBusy = false; btn.disabled = false; });
+}
 
 /* ---------- QIF-Parser ---------- */
 const QIF = {
@@ -1446,8 +1463,12 @@ function pensionContrib(a) {
   if (p.contrib != null && p.contrib !== '') return { amount: +p.contrib, manual: true };
   const from = addMonths(TODAY, -12), list = DB.tx.filter(t => t.acct === a.name && t.amount > 0 && t.date > from && t.date <= TODAY && t.transfer);
   if (!list.length) return { amount: 0, manual: false };
-  const first = list.reduce((m, t) => t.date < m ? t.date : m, TODAY);
-  const months = Math.max(1, Math.min(12, Math.round(daysBetween(first, TODAY) / 30.44) + 1));
+  const first = list.reduce((m, t) => t.date < m ? t.date : m, TODAY), last = list.reduce((m, t) => t.date > m ? t.date : m, first);
+  // Zeitraum, den die Beiträge abdecken: bei mehreren Zahlungen ihr Abstand mal ihre Zahl (der heutige Beitrag kann noch fehlen),
+  // mindestens die Zeit bis heute, falls Zahlungen ausbleiben; bei einer einzelnen Zahlung wie bisher die Zeit bis heute
+  const span = daysBetween(first, last) / 30.44, sinceFirst = daysBetween(first, TODAY) / 30.44;
+  const covered = list.length > 1 ? Math.max(Math.round(span * list.length / (list.length - 1)), Math.round(sinceFirst)) : Math.round(sinceFirst) + 1;
+  const months = Math.max(1, Math.min(12, covered));
   return { amount: Math.round(list.reduce((x, t) => x + t.amount, 0) / months), manual: false, n: list.length };
 }
 function monthsUntil(d) { const a = new Date(TODAY), b = new Date(d); return Math.max(0, (b.getFullYear() - a.getFullYear()) * 12 + b.getMonth() - a.getMonth() - (b.getDate() < a.getDate() ? 1 : 0)); }
@@ -2148,6 +2169,8 @@ function renameAccount(from, to) {
     for (const s of t.splits || []) if (s.transfer === from) s.transfer = to;
   }
   for (const x of [...(DB.loans || []), ...(DB.contracts || []), ...(DB.rules || [])]) if (x.acct === from) x.acct = to;
+  for (const x of DB.rules || []) if (x.transfer === from) x.transfer = to;   // Umbuchungsregeln greifen sonst still nicht mehr
+  for (const x of Object.values(DB.securities || {})) if (x.fix && from in x.fix) { x.fix[to] = x.fix[from]; delete x.fix[from]; }   // Stückzahl-Korrekturen je Depot
   for (const s of DB.statements || []) if (s.acct === from) s.acct = to;
   for (const g of DB.groups || []) g.accts = g.accts.map(n => n === from ? to : n);
   if (UI.f.acct === from) UI.f.acct = to;
@@ -3303,6 +3326,7 @@ async function commitCSV(stArg, opts = {}) {
   DB.tx.sort((a, b) => a.date.localeCompare(b.date) || a.id - b.id);
   DB.csvMaps = DB.csvMaps || {}; DB.csvMaps[(st.rows[st.headerIdx] || []).join('|')] = { map: st.map };
   DB.imports.push({ id: impId, file: st.file, date: new Date().toISOString(), count: added.length });
+  save();   // erst speichern, dann hochladen: hängt das Hochladen, ist der Import trotzdem gesichert
   await archiveImported(st, st.acct);
   const acct = st.acct; if (UI.csv === st) UI.csv = null; save();
   const msg = `${added.length} Buchungen in „${acct}“ importiert${removedN ? `, ${removedN} alte ersetzt` : ''}${relinked ? `, ${relinked} Umbuchungen zugeordnet` : ''}${upgraded + merged ? `, ${upgraded + merged} Umbuchungen mit vorhandenen Gegenbuchungen abgeglichen` : ''}${ruled ? `, ${ruled} per Regel zugeordnet` : ''}${ppLinked ? `, ${ppLinked} PayPal-Zahlungen verknüpft` : ''}.`;
@@ -3449,6 +3473,7 @@ async function commitHold(stArg, opts = {}) {
   }
   DB.tx.sort((a, b) => a.date.localeCompare(b.date) || a.id - b.id);
   DB.imports.push({ id: impId, file: st.file, date: new Date().toISOString(), count: nNew });
+  save();
   await archiveImported(st, acct);
   if (UI.csv === st) UI.csv = null; save();
   const msg = `Depotbestand „${acct}“ vom ${dDE(h.date)}: ${nNew} Positionen eingebucht${nFix ? `, ${nFix} Stückzahlen angeglichen` : ''}, ${plan.length - nNew - nFix} unverändert.`;
@@ -3611,6 +3636,7 @@ async function commitPP(stArg, opts = {}) {
   for (const n of added) if (n.pp !== 'pay') { const m = ppBankMatch(n, acct, used); if (m) { used.add(m.id); ppLink(n, m); linked++; } }
   DB.tx.sort((a, b) => a.date.localeCompare(b.date) || a.id - b.id);
   DB.imports.push({ id: impId, file: st.file, date: new Date().toISOString(), count: added.length });
+  save();
   await archiveImported(st, acct);
   if (UI.csv === st) UI.csv = null; save();
   const open = added.filter(n => n.pp !== 'pay' && !n.transfer).length;
@@ -3759,13 +3785,17 @@ async function commitTR(stArg, opts = {}) {
   const ruled = applyRules(added.filter(n => !n.transfer && !n.category)).length;
   DB.tx.sort((a, b) => a.date.localeCompare(b.date) || a.id - b.id);
   DB.imports.push({ id: impId, file: st.file, date: new Date().toISOString(), count: added.length });
+  const pre = importMark(); save();
   await archiveImported(st, cashA);
+  // Marke nach dem Ablegen (die eigene Datei kommt zu den Kontoauszügen); kam währenddessen ein anderer Import oder Auszug dazu, kein Rückgängig
+  const post = importMark(), nSt = m => m.split('#')[1].split('|').filter(Boolean).length;
+  const mark = post.split('#')[0] === pre.split('#')[0] && nSt(post) - nSt(pre) <= 1 ? post : null;
   const empty = old.accts.filter(a => a !== cashA && a !== depA && DB.accounts[a] && !DB.tx.some(t => t.acct === a));
   if (UI.csv === st) UI.csv = null; save();
   const msg = `${added.filter(t => t.acct === cashA).length} Buchungen in „${cashA}“ und ${added.filter(t => t.acct === depA).length} in „${depA}“ importiert${removed ? `, ${removed} vom früheren Import ersetzt` : ''}${ovl.length ? `, ${ovl.length} doppelte aus anderen Importen ersetzt` : ''}${relinked + merged ? `, ${relinked + merged} Umbuchungen verknüpft` : ''}${ruled ? `, ${ruled} per Regel zugeordnet` : ''}.${empty.length ? ` „${empty.join('“, „')}“ ist jetzt leer und kann unter Konten & Daten gelöscht werden.` : ''}`;
   if (opts.auto) return msg;
   UI.f = Object.assign(NOFILTER(), { acct: cashA }); location.hash = 'buchungen'; render();
-  toast(msg, { label: 'Rückgängig', run: () => { DB = JSON.parse(snap); save(); render(); toast('Import rückgängig gemacht.'); } }, 12000);
+  toast(msg, { label: 'Rückgängig', run: () => { if (undoBlocked(mark, true)) return; DB = JSON.parse(snap); save(); render(); toast('Import rückgängig gemacht.'); } }, 12000);
 }
 
 /* ---------- Online-Abruf per FinTS (läuft auf dem Server) ----------
@@ -6197,9 +6227,9 @@ function editorClick(t) {
     else if (a === 'del-yes') {
       const n = ED.orig, inp = $('#del-confirm-name');
       if (inp && inp.value.trim() !== n) { inp.setAttribute('aria-invalid', 'true'); inp.focus(); return toast(`Bitte genau „${n}“ eintippen, dann wird gelöscht.`); }
-      const r = deleteAccount(n); save(); closeDialog(); render();
+      const r = deleteAccount(n), mark = importMark(); save(); closeDialog(); render();
       toast(`Konto „${n}“ gelöscht${r.n ? `, ${r.n} Buchungen entfernt` : ''}${r.freed ? `, ${r.freed} Umbuchungen in anderen Konten stehen jetzt ohne Kategorie da` : ''}.`,
-        { label: 'Rückgängig', run: () => { DB = JSON.parse(r.snap); save(); render(); toast(`Konto „${n}“ ist wieder da.`); } }, 15000);
+        { label: 'Rückgängig', run: () => { if (undoBlocked(mark, true)) return; DB = JSON.parse(r.snap); save(); render(); toast(`Konto „${n}“ ist wieder da.`); } }, 15000);
     }
     else if (a === 'del-no') showDialog();
     else if (a === 'toloan') { const n = ED.orig; acctToLoan(n); }
@@ -6209,10 +6239,10 @@ function editorClick(t) {
     else if (a === 'rmfund') { readAcct(); ED.pension.funds.splice(+t.dataset.i, 1); showDialog(); }
     else if (a === 'penbook') {
       readAcct(); const name = ED.orig, acc = DB.accounts[name]; if (!acc) return;
-      const snap = JSON.stringify(DB.tx), prev = acc.pension;
+      const snap = JSON.stringify(DB.tx), prev = acc.pension, mark = importMark();
       acc.pension = Object.assign({}, acc.pension, { contract: ED.pension.contract });
       const n = bookPensionPayments(name); save(); showDialog(); render();
-      toast(`${n} ${n === 1 ? 'Beitrag' : 'Beiträge'} auf „${name}“ umgebucht.`, { label: 'Rückgängig', run: () => { DB.tx = JSON.parse(snap); acc.pension = prev; save(); if (ED && ED.mode === 'acct') showDialog(); render(); toast('Rückgängig gemacht.'); } }, 12000);
+      toast(`${n} ${n === 1 ? 'Beitrag' : 'Beiträge'} auf „${name}“ umgebucht.`, { label: 'Rückgängig', run: () => { if (undoBlocked(mark)) return; DB.tx = JSON.parse(snap); acc.pension = prev; save(); if (ED && ED.mode === 'acct') showDialog(); render(); toast('Rückgängig gemacht.'); } }, 12000);
     }
     else if (a === 'unloan') { const l = loanOfAcct(ED.orig); if (l) { l.acct = ''; save(); } closeDialog(); render(); toast('Das Konto wird wieder bei den Konten geführt.'); }
     return;
@@ -6331,10 +6361,8 @@ document.addEventListener('click', e => {
   if (t.id === 'co-rescan') return rescanContracts();
   if (t.id === 'co-per-month' || t.id === 'co-per-year') { UI.coPer = t.id === 'co-per-year' ? 'year' : 'month'; try { localStorage.setItem('fm-coper', UI.coPer); } catch (err) {} return render(); }
   if (t.id === 'co-unignore') { const n = DB.contractIgnore.length; DB.contractIgnore = []; save(); render(); return toast(`${n} ausgeblendete Zahlungen werden wieder angezeigt.`); }
-  if (t.id === 'csv-go') return commitCSV();
-  if (t.id === 'tr-go') return commitTR();
-  if (t.id === 'pp-go') return commitPP();
-  if (t.id === 'hold-go') return commitHold();
+  const go = { 'csv-go': commitCSV, 'tr-go': commitTR, 'pp-go': commitPP, 'hold-go': commitHold }[t.id];
+  if (go) return guardedImport(t, go);
   if (t.id === 'csv-cancel') { UI.csv = null; if (!nextCsv()) render(); return; }
   if (t.id === 'stmt-store') { const a = $('#stmt-acct').value; if (!a) return toast('Bitte zuerst das Konto wählen.'); UI.stmtAcct = a; return storeStatements(a, UI.stmtFiles || []); }
   if (t.id === 'stmt-cancel') { UI.stmtFiles = null; return render(); }
