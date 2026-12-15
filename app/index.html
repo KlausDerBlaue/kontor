@@ -2768,35 +2768,79 @@ const isSaveAcct = n => { const a = DB.accounts[n]; return !!a && SAVE_TYPES.has
 const isSpendAcct = n => !!DB.accounts[n] && !isSaveAcct(n) && !isLoanAcct(n);
 function wealthCtx() {
   const plans = new Map(), matchers = (DB.loans || []).filter(l => l.match && !l.acct).map(l => [l, l.match.toLowerCase()]);
-  return {
-    /* Zinsanteil einer Rate: aus dem Tilgungsplan, vor dessen Beginn geschätzt aus Restschuld × Zinssatz / 12 */
-    interest(l, date, amt) {
-      if (!l || l.kind === 'private' || l.direction === 'claim' || !(l.rate > 0)) return 0;
-      if (!plans.has(l.id)) { const m = {}; try { for (const r of loanSchedule(l).rows) if (!r.extra) m[r.date.slice(0, 7)] = (m[r.date.slice(0, 7)] || 0) + r.interest; } catch (e) { } plans.set(l.id, m); }
-      let z = plans.get(l.id)[date.slice(0, 7)];
-      if (z == null) {
-        const debt = l.acct ? Math.max(0, -balance(l.acct, date)) : (l.balance != null && l.balanceDate && date >= l.balanceDate ? l.balance : l.principal) || 0;
-        z = date >= (l.start || '') ? Math.round(debt * l.rate / 1200 * (l.interval === 'quarterly' ? 3 : 1)) : 0;
-      }
-      return Math.max(0, Math.min(amt, z));
-    },
-    matchLoan(t) {
-      if (!matchers.length) return null;
-      const h = `${t.payee || ''} ${t.payeeOrig || ''} ${t.memo || ''}`.toLowerCase();
-      const f = matchers.find(([, m]) => h.includes(m)); return f ? f[0] : null;
+  const byAcct = new Map((DB.loans || []).filter(l => l.acct).map(l => [l.acct, l]));
+  const matchLoan = t => {
+    if (!matchers.length) return null;
+    const h = `${t.payee || ''} ${t.payeeOrig || ''} ${t.memo || ''}`.toLowerCase();
+    const f = matchers.find(([, m]) => h.includes(m)); return f ? f[0] : null;
+  };
+  /* Ein Durchlauf über alle Buchungen: je Kredit die Zahlungen je Monat, wie txParts sie als Rate erkennt */
+  let scan = null;
+  const scanned = () => {
+    if (scan) return scan;
+    scan = new Map(); const of = l => scan.get(l.id) || scan.set(l.id, { months: {}, share: {} }).get(l.id);
+    for (const t of DB.tx) {
+      if (!isSpendAcct(t.acct)) continue;
+      (t.splits && t.splits.length ? t.splits : [t]).forEach((q, i) => {
+        if (!(q.amount < 0) || q.transfer === t.acct) return;
+        const l = q.transfer ? byAcct.get(q.transfer) : catIn(q.category, SAVE_CAT) ? null : matchLoan(t);
+        if (!l) return;
+        const m = of(l).months, mo = t.date.slice(0, 7);
+        (m[mo] = m[mo] || []).push({ key: t.id + ':' + i, amt: -q.amount, date: t.date, id: t.id, i, zins: !q.transfer && /zins/i.test(q.category || ''), off: !!(DB.accounts[t.acct] || {}).inactive });
+      });
     }
+    return scan;
+  };
+  /* Zinsen eines Monats: aus dem Tilgungsplan, vor dessen Beginn geschätzt aus Restschuld × Zinssatz / 12 */
+  const monthZ = (l, mo, date) => {
+    if (!plans.has(l.id)) { const m = {}; try { for (const r of loanSchedule(l).rows) if (!r.extra) m[r.date.slice(0, 7)] = (m[r.date.slice(0, 7)] || 0) + r.interest; } catch (e) { } plans.set(l.id, m); }
+    const z = plans.get(l.id)[mo];
+    if (z != null) return z;
+    const debt = l.acct ? Math.max(0, -balance(l.acct, date)) : (l.balance != null && l.balanceDate && date >= l.balanceDate ? l.balance : l.principal) || 0;
+    return date >= (l.start || '') ? Math.round(debt * l.rate / 1200 * (l.interval === 'quarterly' ? 3 : 1)) : 0;
+  };
+  return {
+    /* Zinsanteil einer Zahlung auf einen Kredit. Jede Buchung in Höhe der vereinbarten Rate (±10 %) trägt einen Monatszins, auch
+       wenn zwei Raten in einen Monat fallen (verrutscht oder vorgezogen). Weitere Zahlungen des Monats, etwa eine Sondertilgung,
+       tragen keinen. Gibt es keine Buchung in Ratenhöhe (Rate geändert oder geteilt), verteilt sich ein Monatszins auf alle, der Reihe
+       nach. Teile mit Zins-Kategorie kommen zuerst. key: Buchung und Split-Teil, wie txParts sie zählt. */
+    interest(l, date, amt, key) {
+      if (!l || l.kind === 'private' || l.direction === 'claim' || !(l.rate > 0)) return 0;
+      const p = scanned().get(l.id), mo = date.slice(0, 7), list = p && p.months[mo];
+      if (key == null || !list || !list.some(e => e.key === key)) return Math.max(0, Math.min(amt, monthZ(l, mo, date)));
+      if (!p.share[mo]) {
+        const near = v => l.payment > 0 && Math.abs(v - l.payment) <= l.payment * 0.1, sh = p.share[mo] = {}, pay = {};
+        for (const e of list) { sh[e.key] = 0; e.z = monthZ(l, mo, e.date); }   // z = 0: vor Kreditbeginn oder Auszahlung, trägt nichts
+        const rank = e => e.zins ? 0 : near(e.amt) ? 1 : 2;
+        const ord = list.filter(e => e.z > 0).sort((a, b) => rank(a) - rank(b) || a.off - b.off || a.date.localeCompare(b.date) || a.id - b.id || a.i - b.i);
+        const spread = es => { let z = es.length ? es[0].z : 0; for (const e of es) { sh[e.key] = Math.max(0, Math.min(e.amt, z)); z -= sh[e.key]; } };
+        // Eine Zahlung ist eine Buchung mit allen Teilen; Zins und Tilgung als zwei Abbuchungen am selben Tag gehören paarweise zusammen
+        const solo = e => list.filter(x => x.id === e.id).length === 1, mate = new Map();
+        for (const e of ord) if (e.zins && !near(e.amt) && solo(e)) {
+          const c = ord.filter(x => x !== e && !x.zins && x.date === e.date && solo(x) && !mate.has(x.id)), m = c.find(x => near(x.amt + e.amt)) || c.find(x => near(x.amt));
+          if (m) mate.set(m.id, e.id);
+        }
+        for (const e of ord) { const k = mate.get(e.id) || e.id; (pay[k] = pay[k] || []).push(e); }
+        const rates = Object.values(pay).filter(es => near(es.reduce((n, e) => n + e.amt, 0)) || es.some(e => near(e.amt)));
+        if (rates.length) rates.forEach(spread); else spread(ord);
+      }
+      return p.share[mo][key] || 0;
+    },
+    matchLoan
   };
 }
 /* Teile einer Buchung nach Art: in, out (mit Kategorie), save (Sparen/Entnahme, to = Ziel), tilg (Tilgung/Kreditaufnahme), x (neutrale Umbuchung) */
 function txParts(t, ctx) {
   const A = t.acct, spend = isSpendAcct(A), out = [];
   const parts = t.splits && t.splits.length ? t.splits.map(x => ({ transfer: x.transfer, cat: x.category, amount: x.amount })) : [{ transfer: t.transfer, cat: t.category, amount: t.amount }];
+  let i = -1;   // Index des Teils, für die Verteilung der Monatszinsen
   const rate = (l, amount, cat, to) => {
-    const z = ctx.interest(l, t.date, -amount);
+    const z = ctx.interest(l, t.date, -amount, t.id + ':' + i);
     if (z) out.push({ kind: 'out', amount: -z, cat: cat || 'Kreditzinsen', interest: true });
     if (amount + z) out.push({ kind: 'tilg', amount: amount + z, to });
   };
   for (const q of parts) {
+    i++;
     if (q.transfer) {
       if (q.transfer === A) continue;
       const B = q.transfer;
