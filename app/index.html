@@ -1058,6 +1058,16 @@ function ensureModel(d) {
   }
   d.tags.sort((a, b) => a.localeCompare(b, 'de'));
   linkTransfers(d);
+  if (!d.copyOfV1) {
+    // Bis hier galt jede verknüpfte, von Hand angelegte Buchung als Kopie ihrer Gegenseite. Für vorhandene Paare bleibt das so,
+    // weil sich nicht mehr erkennen lässt, ob sie im Dialog mit angelegt oder eigenständig erfasst wurden.
+    const byId = new Map(d.tx.map(t => [t.id, t]));
+    for (const o of d.tx) {
+      const t = o.link && byId.get(o.link);
+      if (t && !o.imp && !o.gen && o.copyOf == null && t.gen !== o.id && String(o.key || '').startsWith('m')) o.copyOf = t.id;
+    }
+    d.copyOfV1 = true;
+  }
   if (!d.counterpartsV1 && d.tx.length) {
     // Einmalige Nachbesserung für Daten, die vor dieser Version importiert wurden
     const n = addCounterparts(d, d.tx.slice());
@@ -1180,8 +1190,10 @@ function dedupeTransfers(d) {
   }
   return n;
 }
-/* Erzeugte oder von Hand angelegte Gegenbuchung? Echte (importierte) Buchungen gehören der Bank und werden nicht angepasst. */
-const isOwnCounterpart = (t, o) => o.gen === t.id || (!o.imp && String(o.key || '').startsWith('m'));
+/* Ist o eine Kopie, die Kontor zu t angelegt hat? Erzeugt beim Import oder Verknüpfen (gen) oder im Dialog bzw. Kassenbuch
+   mit angelegt (copyOf). Nur solche Kopien werden angepasst oder entfernt. Importierte und eigenständig erfasste Buchungen
+   bleiben, ebenso das Original, wenn t selbst die Kopie ist. */
+const isOwnCounterpart = (t, o) => o.gen === t.id || (o.copyOf === t.id && t.gen !== o.id);
 /* Löst die Verknüpfung. Erzeugte oder von Hand angelegte Gegenbuchungen verschwinden,
    echte (importierte) Buchungen im anderen Konto bleiben und stehen danach ohne Kategorie da. */
 function unlinkCounterpart(t) {
@@ -1189,6 +1201,7 @@ function unlinkCounterpart(t) {
   delete t.link; if (!o) return null;
   delete o.link;
   if (isOwnCounterpart(t, o)) { DB.tx = DB.tx.filter(x => x !== o); return 'deleted'; }
+  delete o.copyOf; delete t.copyOf;   // beide stehen jetzt für sich, auch bei späterem Neuverknüpfen
   o.transfer = null; o.category = ''; return o;
 }
 /* Buchung zur Umbuchung machen: vorhandenes Gegenstück verknüpfen oder Gegenbuchung anlegen.
@@ -1717,7 +1730,8 @@ function saveTx() {
   const old = t && t.link ? DB.tx.find(x => x.id === t.link) : null, oldReal = !!old && !isOwnCounterpart(t, old);
   const stays = !!old && tr && e.other !== e.acct && e.other === old.acct;   // Gegenkonto unverändert
   if (oldReal && stays && amount !== t.amount && amount !== -old.amount)
-    return toast(`Die Gegenbuchung in „${old.acct}“ stammt aus einem Import und lautet auf ${money(old.amount)}. Der Betrag lässt sich nur ändern, wenn du auch die Art oder das Gegenkonto änderst.`);
+    return toast(t.gen === old.id || t.copyOf === old.id ? `Diese Buchung ist eine Kopie der Buchung in „${old.acct}“ über ${money(old.amount)}. Ändere den Betrag dort.`
+      : `Die Gegenbuchung in „${old.acct}“ ${old.imp ? 'stammt aus einem Import' : 'ist eigenständig erfasst'} und lautet auf ${money(old.amount)}. Der Betrag lässt sich nur ändern, wenn du auch die Art oder das Gegenkonto änderst.`);
   if (!t) { t = { id: ++DB.seq, imp: null, number: '', cleared: '' }; t.key = 'm' + t.id; DB.tx.push(t); }
   const prevCat = t.category, prevTags = t.tags || [];
   Object.assign(t, {
@@ -1747,6 +1761,7 @@ function saveTx() {
       } else {
         const o = old || (() => { const n = { id: ++DB.seq, imp: null, number: '', cleared: '' }; n.key = 'm' + n.id; DB.tx.push(n); return n; })();
         Object.assign(o, { acct: e.other, date: e.date, amount: -amount, payee: t.payee, memo: t.memo, category: '', transfer: e.acct, splits: [], tags: e.tags.slice(), link: t.id });
+        if (!old) { o.copyOf = t.id; if (!e.id) t.copyOf = o.id; }   // beide Seiten neu: jede ist Kopie der anderen, wie bisher
         t.link = o.id; note = old ? ' Die Gegenbuchung wurde mit angepasst.' : ' Die Gegenbuchung wurde angelegt.';
       }
     }
@@ -1763,13 +1778,19 @@ function saveTx() {
   save(); closeDialog(); render();
   toast((wasNew ? 'Buchung angelegt.' : 'Buchung gespeichert.') + note + (ruled ? ` Per Regel zugeordnet: ${ruleAction(ruled)}.` : ''), null, ruled ? 8000 : 5000);
 }
+/* Erzeugte Gegenbuchungen der Split-Teile: unverknüpft, noch auf dieses Konto gebucht */
+const splitCopies = t => t.splits && t.splits.length ? DB.tx.filter(x => x.gen === t.id && !x.link && x.transfer === t.acct) : [];
 function deleteTx(id) {
   const t = DB.tx.find(x => x.id === id); if (!t) return;
   for (const f of (t.files || []).slice()) removeReceipt(t.id, f.id);
-  const gone = [t.id, t.link].filter(Boolean);
-  DB.tx = DB.tx.filter(x => !gone.includes(x.id));
+  // Eigene Gegenbuchung geht mit, eine importierte oder eigenständig erfasste bleibt ohne Zuordnung stehen
+  const freed = unlinkCounterpart(t);
+  const parts = splitCopies(t);
+  DB.tx = DB.tx.filter(x => x !== t && !parts.includes(x));
   save(); closeDialog(); render();
-  toast(gone.length > 1 ? 'Buchung und Gegenbuchung gelöscht.' : 'Buchung gelöscht.');
+  const n = parts.length + (freed === 'deleted' ? 1 : 0);
+  toast((n ? `Buchung und ${n === 1 ? 'Gegenbuchung' : n + ' Gegenbuchungen'} gelöscht.` : 'Buchung gelöscht.')
+    + (freed && freed !== 'deleted' ? ` Die Gegenbuchung in „${freed.acct}“ bleibt und steht jetzt ohne Kategorie da.` : ''), null, freed && freed !== 'deleted' ? 8000 : 5000);
 }
 
 function acctForm() {
@@ -5418,7 +5439,7 @@ function saveCash(more) {
   if (e.kind === 'tin') {
     if (!e.other || !DB.accounts[e.other] || e.other === e.acct) return toast('Bitte das Konto wählen, von dem du abgehoben hast.');
     const a = mk(e.acct, amt), b = mk(e.other, -amt);
-    Object.assign(a, { transfer: e.other, link: b.id, payee: 'Bargeldabhebung' }); Object.assign(b, { transfer: e.acct, link: a.id, payee: 'Bargeldabhebung' });
+    Object.assign(a, { transfer: e.other, link: b.id, copyOf: b.id, payee: 'Bargeldabhebung' }); Object.assign(b, { transfer: e.acct, link: a.id, copyOf: a.id, payee: 'Bargeldabhebung' });
     msg = `${money(amt)} von „${e.other}“ abgehoben.`;
   } else {
     const t = mk(e.acct, e.kind === 'out' ? -amt : amt);
@@ -6232,8 +6253,9 @@ function editorClick(t) {
   }
   else if (a === 'rmsplit') { ED.splits.splice(+t.dataset.i, 1); if (ED.splits.length < 1) { ED.splitOn = false; } showDialog(); }
   else if (a === 'del') {
-    const t0 = DB.tx.find(x => x.id === ED.id);
-    $('#ed-del-box').innerHTML = `<span>${t0 && t0.link ? 'Buchung und Gegenbuchung löschen?' : 'Buchung löschen?'}</span><button type="button" class="danger" data-ed="del-yes">Ja, löschen</button><button type="button" data-ed="del-no">Nein</button>`;
+    const t0 = DB.tx.find(x => x.id === ED.id), o = t0 && t0.link ? DB.tx.find(x => x.id === t0.link) : null;
+    const n = (t0 ? splitCopies(t0).length : 0) + (o && isOwnCounterpart(t0, o) ? 1 : 0);
+    $('#ed-del-box').innerHTML = `<span>${n ? `Buchung und ${n === 1 ? 'Gegenbuchung' : n + ' Gegenbuchungen'} löschen?` : 'Buchung löschen?'}${o && !isOwnCounterpart(t0, o) ? ` Die Gegenbuchung in „${esc(o.acct)}“ bleibt.` : ''}</span><button type="button" class="danger" data-ed="del-yes">Ja, löschen</button><button type="button" data-ed="del-no">Nein</button>`;
   }
   else if (a === 'del-yes') deleteTx(ED.id);
   else if (a === 'del-no') showDialog();
