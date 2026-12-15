@@ -95,11 +95,12 @@ def _safe_folder(acct):
 
 
 def _unique(path):
-    if not os.path.exists(path):
+    # lexists: auch ein verwaister Link belegt den Namen, sonst würde er überschrieben bzw. open('xb') schlüge fehl
+    if not os.path.lexists(path):
         return path
     base, ext = os.path.splitext(path)
     i = 2
-    while os.path.exists(f'{base} ({i}){ext}'):
+    while os.path.lexists(f'{base} ({i}){ext}'):
         i += 1
     return f'{base} ({i}){ext}'
 
@@ -107,6 +108,12 @@ def _unique(path):
 def _kind(name):
     n = name.lower()
     return 'pdf' if n.endswith('.pdf') else 'csv' if n.endswith(('.csv', '.txt')) else 'other'
+
+
+# Mehrere Anfragen gleichzeitig (ThreadingHTTPServer, Eingangsordner je offenem Tab): Zielnamen wählen, Dateien
+# verschieben und Gründe ändern unter einem Lock. Sonst bekommen zwei Dateien denselben Zielnamen und eine wird
+# überschrieben, oder Gründe gehen verloren und die Temp-Datei fehlt beim Umbenennen.
+_FILES_LOCK = threading.RLock()
 
 
 def _reasons_file():
@@ -186,31 +193,34 @@ def pdf_info(box, name):
 def to_inbox(name, reason):
     name = _safe_name(name)
     src = os.path.join(_drop(), name)
-    dst = _unique(os.path.join(_drop(), INBOX, name))
-    shutil.move(src, dst)
-    r = _reasons()
-    r[os.path.basename(dst)] = str(reason or '')[:500]
-    _save_reasons(r)
+    with _FILES_LOCK:
+        dst = _unique(os.path.join(_drop(), INBOX, name))
+        shutil.move(src, dst)
+        r = _reasons()
+        r[os.path.basename(dst)] = str(reason or '')[:500]
+        _save_reasons(r)
     return os.path.basename(dst)
 
 
 def requeue(name):
     """Aus der Inbox zurück in den Eingang, damit die App es erneut versucht."""
     name = _safe_name(name)
-    dst = _unique(os.path.join(_drop(), name))
-    shutil.move(os.path.join(_drop(), INBOX, name), dst)
-    r = _reasons()
-    r.pop(name, None)
-    _save_reasons(r)
+    with _FILES_LOCK:
+        dst = _unique(os.path.join(_drop(), name))
+        shutil.move(os.path.join(_drop(), INBOX, name), dst)
+        r = _reasons()
+        r.pop(name, None)
+        _save_reasons(r)
     # Zeitstempel erneuern, sonst wartet die Prüfung nicht; neu ist es ja nicht
     return os.path.basename(dst)
 
 
 def _forget_reason(box, name):
     if box == 'inbox':
-        r = _reasons()
-        if r.pop(name, None) is not None:
-            _save_reasons(r)
+        with _FILES_LOCK:
+            r = _reasons()
+            if r.pop(name, None) is not None:
+                _save_reasons(r)
 
 
 def archive(box, name, acct):
@@ -218,17 +228,19 @@ def archive(box, name, acct):
     name = _safe_name(name)
     folder = os.path.join(_archive_dir(), _safe_folder(acct))
     os.makedirs(folder, exist_ok=True)
-    dst = _unique(os.path.join(folder, name))
-    shutil.move(os.path.join(_box_dir(box), name), dst)
-    _forget_reason(box, name)
+    with _FILES_LOCK:
+        dst = _unique(os.path.join(folder, name))
+        shutil.move(os.path.join(_box_dir(box), name), dst)
+        _forget_reason(box, name)
     return {'path': os.path.relpath(dst, _archive_dir()).replace(os.sep, '/'), 'size': os.path.getsize(dst)}
 
 
 def trash(box, name):
     name = _safe_name(name)
     os.makedirs(_trash_dir(), exist_ok=True)
-    shutil.move(os.path.join(_box_dir(box), name), _unique(os.path.join(_trash_dir(), name)))
-    _forget_reason(box, name)
+    with _FILES_LOCK:
+        shutil.move(os.path.join(_box_dir(box), name), _unique(os.path.join(_trash_dir(), name)))
+        _forget_reason(box, name)
 
 
 # ---------- Archiv ----------
@@ -254,9 +266,14 @@ def archive_upload(acct, name, data, kind='', year=''):
     if kind == 'beleg' and re.fullmatch(r'(19|20)\d\d', str(year or '')):
         folder = os.path.join(folder, str(year))
     os.makedirs(folder, exist_ok=True)
-    dst = _unique(os.path.join(folder, name))
-    with open(dst, 'wb') as f:
-        f.write(data)
+    with _FILES_LOCK:
+        dst = _unique(os.path.join(folder, name))
+        try:
+            f = open(dst, 'xb')   # nie eine vorhandene Datei überschreiben
+        except FileExistsError:   # gerade von außen (Netzlaufwerk) angelegt
+            raise ValueError('Datei mit diesem Namen ist gerade entstanden, bitte noch einmal versuchen')
+        with f:
+            f.write(data)
     return {'path': os.path.relpath(dst, _root(kind)).replace(os.sep, '/'), 'size': len(data)}
 
 
@@ -269,4 +286,5 @@ def archive_read(rel, kind=''):
 def archive_delete(rel, kind=''):
     p = _archive_path(rel, kind)
     os.makedirs(_trash_dir(), exist_ok=True)
-    shutil.move(p, _unique(os.path.join(_trash_dir(), os.path.basename(p))))
+    with _FILES_LOCK:
+        shutil.move(p, _unique(os.path.join(_trash_dir(), os.path.basename(p))))

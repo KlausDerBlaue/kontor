@@ -208,12 +208,26 @@ def profile_by_login(user):
 
 # ---------- Datenablage ----------
 
+class StoreBroken(Exception):
+    pass
+
+
 def read_store(pid):
     try:
         with open(data_file(pid), 'r', encoding='utf-8') as f:
-            return json.load(f)
+            store = json.load(f)
     except FileNotFoundError:
         return {'rev': 0, 'saved': None, 'data': None}
+    except (ValueError, OSError, RecursionError) as e:   # kaputtes JSON, fehlende Leserechte, zu tief verschachtelt
+        store = e
+    else:
+        if isinstance(store, dict) and isinstance(store.get('rev'), int) and isinstance(store.get('data'), (dict, type(None))):
+            return store
+        store = ValueError('unerwarteter Inhalt')
+    log(f'Datendatei {data_file(pid)} lässt sich nicht lesen: {store}')
+    raise StoreBroken('Die Datendatei kontor.json lässt sich nicht lesen. Sie bleibt unverändert, Kontor speichert nichts, '
+                      'bis sie repariert ist. Zum Wiederherstellen eine Sicherung aus dem Ordner backups im Datenordner '
+                      'als kontor.json zurückkopieren.') from (store if isinstance(store, Exception) else None)
 
 
 def write_store(pid, store):
@@ -456,11 +470,32 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def body_length(self):
+        """Content-Length als Zahl ab 0 (die Obergrenze prüft der Aufrufer); ein negativer Wert ließe rfile.read bis zum Verbindungsende warten."""
+        try:
+            n = int(self.headers.get('Content-Length') or 0)
+        except ValueError:
+            raise ValueError('Ungültige Länge')
+        if n < 0:
+            raise ValueError('Ungültige Länge')
+        return n
+
+    def read_body(self, n):
+        """Body lesen. Schickt der Client weniger als angekündigt, hielte rfile.read den Thread ewig: Zeitgrenze je
+        Lesevorgang, nur hier. Antworten (große Archivdateien über langsame Leitungen) bleiben ohne Grenze."""
+        if not n:
+            return b''
+        self.connection.settimeout(60)
+        try:
+            return self.rfile.read(n)
+        finally:
+            self.connection.settimeout(None)
+
     def read_json(self):
-        n = int(self.headers.get('Content-Length') or 0)
+        n = self.body_length()
         if n > MAX_BODY:
             raise ValueError('Anfrage zu groß')
-        raw = self.rfile.read(n) if n else b''
+        raw = self.read_body(n)
         return json.loads(raw.decode('utf-8')) if raw else {}
 
     def home(self):
@@ -583,8 +618,11 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(200, {'ip': self.client_address[0], 'home': self.home(), 'mode': self.mode(),
                                         'remote': ACCESS['remote'], 'nets': ACCESS['nets'], 'auth': bool(AUTH['hash'])})
         if path == '/api/data':
-            with LOCK:
-                store = read_store(self.pid)
+            try:
+                with LOCK:
+                    store = read_store(self.pid)
+            except StoreBroken as e:
+                return self.send_json(500, {'error': str(e)})
             return self.send_json(200, store)
         if path == '/api/backups':
             return self.send_json(200, backup_overview(self.pid))
@@ -661,12 +699,15 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == '/api/archive/upload':
             q = parse_qs(urlparse(self.path).query)
-            n = int(self.headers.get('Content-Length') or 0)
+            try:
+                n = self.body_length()
+            except ValueError as e:
+                return self.send_json(400, {'error': str(e)})
             if n > MAX_BODY:
                 return self.send_json(413, {'error': 'Datei zu groß'})
             try:
                 qa = lambda k: (q.get(k) or [''])[0]
-                return self.send_json(200, drop.archive_upload(qa('acct'), qa('name'), self.rfile.read(n), qa('kind'), qa('year')))
+                return self.send_json(200, drop.archive_upload(qa('acct'), qa('name'), self.read_body(n), qa('kind'), qa('year')))
             except ValueError as e:
                 return self.send_json(400, {'error': str(e)})
         if path != '/api/data':
@@ -679,7 +720,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(400, {'error': 'Das sieht nicht nach Kontor-Daten aus.'})
         expected = self.headers.get('If-Match', '')
         with LOCK:
-            store = read_store(self.pid)
+            try:
+                store = read_store(self.pid)
+            except StoreBroken as e:   # nicht überschreiben: die Datei soll für eine Rettung erhalten bleiben
+                return self.send_json(500, {'error': str(e)})
             if expected != '' and str(store['rev']) != expected:
                 return self.send_json(409, {'error': 'Auf dem Server liegt ein neuerer Stand.', 'rev': store['rev']})
             backup_if_due(self.pid)
