@@ -117,10 +117,13 @@ PDFs müssen echten Text enthalten. Eingescannte Auszüge ohne Texterkennung lan
 
 ## Sicherheit
 
-- **Passwort setzen.** Ohne Passwort kann jeder im Heimnetz die Finanzdaten sehen. Gespeichert wird nur ein
+- **Passwort setzen.** Ohne Passwort kann jeder im Heimnetz die Finanzdaten sehen. Adressen aus dem Internet weist
+  Kontor dann ab. Hinter einem Reverse Proxy oder bei IPv6-Freigaben über Docker erkennt es sie aber nicht, und ein
+  eigenes Netz mit öffentlichen Adressen muss als Heimnetz eingetragen sein. Gespeichert wird nur ein
   Hash (PBKDF2-SHA256) in `appdata/kontor/auth.json`, nicht das Passwort. Statt Klartext in der Vorlage geht auch
   die Variable `APP_PASSWORD_HASH`; den Wert erzeugt `docker exec -it kontor python /srv/server/app.py hash`.
   **Passwort vergessen:** `appdata/kontor/auth.json` löschen, in der Vorlage ein neues Passwort eintragen, Container neu starten.
+  Dasselbe hilft, wenn die Datei beschädigt ist: Kontor bleibt dann gesperrt, statt ohne Anmeldung zu starten.
 - Nicht ins Internet freigeben. Für den Zugriff von unterwegs WireGuard (in Unraid eingebaut) nutzen.
 - **Zugriff über VPN begrenzen:** In Kontor unter **Einstellungen → Sicherheit** wählen, was Geräte außerhalb des
   Heimnetzes dürfen: voller Zugriff, nur lesen oder gesperrt. Heimnetz sind standardmäßig `192.168.0.0/16` und

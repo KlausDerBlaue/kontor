@@ -19,6 +19,8 @@ Umgebungsvariablen:
 Anmeldung per Browser-Dialog (Benutzername beliebig). Passwort vergessen: DATA_DIR/auth.json löschen
 und APP_PASSWORD neu setzen.
 Zugriff aus anderen Netzen (z. B. VPN) regelt DATA_DIR/access.json: voll, nur lesen oder gesperrt.
+Ohne Passwort sind Adressen aus dem Internet gesperrt, außer sie sind dort als Heimnetz eingetragen.
+Ist auth.json vorhanden, aber nicht lesbar, bleibt Kontor gesperrt, bis sie repariert oder gelöscht ist.
 
 Sicherungen in DATA_DIR/backups: stündlich und täglich beim Speichern, dazu bei jedem
 Start mit einer neuen Version (kontor-vor-<version>-<zeit>.json, die letzten 10 bleiben).
@@ -309,7 +311,8 @@ def backup_overview(pid):
 # Format (auch für APP_PASSWORD_HASH): pbkdf2_sha256$<runden>$<salz hex>$<hash hex>
 
 PBKDF2_ROUNDS = 600_000
-AUTH = {'hash': ''}          # aktueller Hash; leer = keine Anmeldung
+HASH_FORMAT = re.compile(r'pbkdf2_sha256\$\d+\$(?:[0-9a-fA-F]{2})*\$[0-9a-f]{64}')
+AUTH = {'hash': '', 'broken': False}    # aktueller Hash; leer = keine Anmeldung. broken: auth.json nicht lesbar, alles gesperrt
 _AUTH_OK = set()             # Fingerabdrücke schon geprüfter Passwörter (PBKDF2 ist absichtlich langsam)
 _AUTH_LOCK = threading.Lock()
 
@@ -332,30 +335,32 @@ def check_hash(pw, stored):
 
 
 def set_password_hash(h):
-    AUTH['hash'] = h
+    # Leerer Hash: Anmeldung bewusst abgeschaltet, APP_PASSWORD schaltet sie beim Neustart nicht wieder ein
+    os.makedirs(DATA_DIR, exist_ok=True)
+    tmp = AUTH_FILE + '.tmp'
+    with open(tmp, 'w', encoding='utf-8') as f:
+        json.dump({'hash': h, 'changed': datetime.now().isoformat(timespec='seconds')}, f)
+    os.replace(tmp, AUTH_FILE)
+    try:
+        os.chmod(AUTH_FILE, 0o600)
+    except OSError:
+        pass
+    AUTH['hash'] = h            # erst nach dem Schreiben: Sonst gälte die Änderung nur bis zum Neustart
     _AUTH_OK.clear()
-    if h:
-        os.makedirs(DATA_DIR, exist_ok=True)
-        tmp = AUTH_FILE + '.tmp'
-        with open(tmp, 'w', encoding='utf-8') as f:
-            json.dump({'hash': h, 'changed': datetime.now().isoformat(timespec='seconds')}, f)
-        os.replace(tmp, AUTH_FILE)
-        try:
-            os.chmod(AUTH_FILE, 0o600)
-        except OSError:
-            pass
-    else:
-        # Anmeldung bewusst abgeschaltet: leerer Eintrag, damit APP_PASSWORD sie beim Neustart nicht wieder einschaltet
-        with open(AUTH_FILE, 'w', encoding='utf-8') as f:
-            json.dump({'hash': '', 'changed': datetime.now().isoformat(timespec='seconds')}, f)
 
 
 def load_auth():
     """Reihenfolge: in Kontor gespeicherter Hash > APP_PASSWORD_HASH > APP_PASSWORD (wird beim ersten Start gehasht)."""
     try:
         with open(AUTH_FILE, encoding='utf-8') as f:
-            AUTH['hash'] = json.load(f).get('hash', '')
-        if PASSWORD and not check_hash(PASSWORD, AUTH['hash']):
+            h = json.load(f)['hash']
+        if not isinstance(h, str) or (h and not HASH_FORMAT.fullmatch(h)):
+            raise ValueError('kein gültiger Eintrag')
+        AUTH['hash'] = h
+        if PASSWORD and not h:
+            log('Hinweis: Die Anmeldung wurde in Kontor abgeschaltet, APP_PASSWORD wird ignoriert. Zum Einschalten in Kontor ein Passwort '
+                'einrichten oder auth.json löschen und neu starten.')
+        elif PASSWORD and not check_hash(PASSWORD, AUTH['hash']):
             log('Hinweis: APP_PASSWORD wird ignoriert, es gilt das in Kontor gespeicherte Passwort.')
         elif PASSWORD:
             log('Hinweis: Das Passwort ist als Hash gespeichert. Die Variable APP_PASSWORD kann jetzt leer bleiben.')
@@ -363,7 +368,10 @@ def load_auth():
     except FileNotFoundError:
         pass
     except Exception as e:
-        log(f'auth.json nicht lesbar ({e}), Anmeldung aus den Variablen')
+        # Nicht auf die Variablen ausweichen: Dort steht oft nichts mehr oder ein altes Passwort
+        AUTH['broken'] = True
+        log(f'auth.json nicht lesbar ({type(e).__name__}: {e}). Kontor bleibt gesperrt, bis die Datei repariert oder gelöscht ist.')
+        return
     if PASSWORD_HASH:
         AUTH['hash'] = PASSWORD_HASH
     elif PASSWORD:
@@ -423,13 +431,24 @@ def save_access():
     os.replace(tmp, ACCESS_FILE)
 
 
-def is_home(ip, nets=None):
+def _addr(ip):
     try:
         a = ipaddress.ip_address(ip)
     except ValueError:
+        return None
+    return getattr(a, 'ipv4_mapped', None) or a
+
+
+def is_public(ip):
+    """Adresse aus dem Internet? Private Netze (192.168.x, 10.x, 172.16-31.x, 100.64.x, fd00::) sind es nicht, also auch kein VPN."""
+    a = _addr(ip)
+    return a is None or a.is_global
+
+
+def is_home(ip, nets=None):
+    a = _addr(ip)
+    if a is None:
         return False
-    if getattr(a, 'ipv4_mapped', None):
-        a = a.ipv4_mapped
     if a.is_loopback:
         return True
     return any(a in n for n in map(_net, nets if nets is not None else ACCESS['nets']) if n and n.version == a.version)
@@ -498,19 +517,36 @@ class Handler(BaseHTTPRequestHandler):
         return ok
 
     def mode(self):
-        """full / read / off für diese Anfrage"""
-        return 'full' if self.home() else ACCESS['remote']
+        """full / read / off für diese Anfrage. Ohne Passwort bleibt das Internet draußen (Portfreigabe im Router);
+        Heimnetz und VPN gelten wie eingestellt."""
+        if self.home():
+            return 'full'
+        if self.no_password():
+            return 'off'
+        return ACCESS['remote']
+
+    def no_password(self):
+        """Gesperrt, weil die Anfrage aus dem Internet kommt und kein Passwort eingerichtet ist?"""
+        return not AUTH['hash'] and not self.home() and is_public(self.client_address[0])
+
+    def locked(self, code, text):
+        """Gesperrt: der App als JSON, damit offene Tabs den Grund zeigen können, sonst als Text"""
+        if self.path.startswith('/api/'):
+            self.send_json(code, {'error': text})
+        else:
+            self.deny(code, text)
+        return False
 
     def authorized(self):
         self.scope, self.pw = None, ''      # scope: Profil-ID bei Anmeldung mit Profilpasswort, sonst alle Profile
         if self.mode() == 'off':
-            body = 'Kontor ist von außerhalb des Heimnetzes gesperrt.'.encode('utf-8')
-            self.send_response(403)
-            self.send_header('Content-Type', 'text/plain; charset=utf-8')
-            self.send_header('Content-Length', str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-            return False
+            return self.locked(403, 'Kontor ist aus dem Internet gesperrt, solange kein Passwort eingerichtet ist. Das geht im Heimnetz '
+                               'unter Einstellungen → Sicherheit.' if self.no_password() and not AUTH['broken'] else
+                               'Kontor ist von außerhalb des Heimnetzes gesperrt.')
+        if AUTH['broken']:
+            return self.locked(503, 'Kontor ist gesperrt: Die Passwortdatei auth.json im Datenordner lässt sich nicht lesen. Entweder die '
+                               'Datei reparieren oder sie löschen und APP_PASSWORD neu setzen, dann Kontor neu starten. Ohne APP_PASSWORD '
+                               'startet Kontor danach ohne Anmeldung. Die Finanzdaten sind davon nicht betroffen.')
         if not AUTH['hash']:
             return self.enter()
         h = self.headers.get('Authorization', '')
@@ -872,7 +908,12 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(400, {'error': 'Das neue Passwort braucht mindestens 8 Zeichen.'})
         if not new and not self.home():
             return self.send_json(403, {'error': 'Die Anmeldung lässt sich nur aus dem Heimnetz abschalten.'})
-        set_password_hash(make_hash(new) if new else '')
+        try:
+            set_password_hash(make_hash(new) if new else '')
+        except OSError as e:
+            log(f'auth.json nicht beschreibbar: {e}')
+            return self.send_json(500, {'error': 'Das Passwort ließ sich nicht speichern, es bleibt beim bisherigen Stand. '
+                                                 'Ist der Datenordner voll oder schreibgeschützt?'})
         for pid in list(PROFILES):
             vault.rekey(pdir(pid), 'main', old, new)
         log('Passwort geändert' if new else 'Anmeldung abgeschaltet')
@@ -911,6 +952,9 @@ def main():
         return
     os.makedirs(DATA_DIR, exist_ok=True)
     load_auth()
+    if AUTH['hash'] and check_hash('bitte-aendern', AUTH['hash']):
+        log('WARNUNG: Es gilt noch das Passwort „bitte-aendern“ aus der früheren docker-compose.yml, das jeder nachlesen kann. '
+            'Bitte in Kontor unter Einstellungen → Sicherheit ändern.')
     load_access()
     load_profiles()
     if not os.path.exists(data_file(MAIN)) and os.path.exists(OLD_DATA_FILE):
@@ -923,7 +967,7 @@ def main():
     srv = ThreadingHTTPServer((HOST, PORT), Handler)
     srv.daemon_threads = True
     log(f'Kontor {VERSION} auf Port {PORT}, Daten in {DATA_DIR}, '
-        f'Anmeldung {"an" if AUTH["hash"] else "AUS"}, von außen {ACCESS_MODES[ACCESS["remote"]]}, FinTS {"bereit" if fints_session.available() else "nicht installiert"}'
+        f'Anmeldung {"GESPERRT (auth.json nicht lesbar)" if AUTH["broken"] else "an" if AUTH["hash"] else "AUS"}, von außen {ACCESS_MODES[ACCESS["remote"]]}{" (aus dem Internet gesperrt)" if not AUTH["hash"] and ACCESS["remote"] != "off" else ""}, FinTS {"bereit" if fints_session.available() else "nicht installiert"}'
         f'{"" if fints_session.PRODUCT_ID else " (ohne Produkt-ID)"}')
     drop.setup(DATA_DIR)
     log(f'Eingangsordner {drop.DROP_DIR} {"bereit" if drop.available() else "FEHLT oder nicht beschreibbar"}')
