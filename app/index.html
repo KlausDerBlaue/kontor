@@ -1613,7 +1613,7 @@ function openTx(id, preset) {
     const kind = t.transfer ? (t.amount < 0 ? 'tout' : 'tin') : (t.amount < 0 ? 'out' : 'in');
     ED = { mode: 'tx', id: t.id, acct: t.acct, date: t.date, kind, amount: Math.abs(t.amount), payee: t.payee, memo: t.memo,
       category: t.category || '', other: t.transfer || '', tags: (t.tags || []).slice(),
-      splitOn: !!(t.splits && t.splits.length), splits: (t.splits || []).map(s => ({ category: s.transfer ? '[' + s.transfer + ']' : s.category, memo: s.memo, amount: Math.abs(s.amount) })) };
+      splitOn: !!(t.splits && t.splits.length), splits: (t.splits || []).map(s => ({ category: s.transfer ? '[' + s.transfer + ']' : s.category, memo: s.memo, amount: t.amount < 0 ? -s.amount : s.amount })) };   // Teile relativ zur Buchung: Abzüge negativ
   } else {
     const accts = Object.values(DB.accounts).filter(a => !a.inactive);
     ED = { mode: 'tx', id: null, acct: (preset && preset.acct) || (isGroupSel(UI.f.acct) ? '' : UI.f.acct) || (accts[0] && accts[0].name) || '', date: TODAY, kind: 'out', amount: 0,
@@ -1676,9 +1676,10 @@ function txForm() {
         <div class="table-wrap"><table><thead><tr><th>Kategorie</th><th>Memo</th><th class="r">Betrag</th><th></th></tr></thead><tbody>
         ${e.splits.map((s, i) => `<tr><td><input type="text" id="sp-cat-${i}" list="catlist" value="${esc(s.category)}" aria-label="Kategorie Teil ${i + 1}"></td>
           <td><input type="text" id="sp-memo-${i}" value="${esc(s.memo)}" aria-label="Memo Teil ${i + 1}"></td>
-          <td class="r"><input type="text" id="sp-amt-${i}" class="sp-amt" inputmode="decimal" value="${s.amount ? amtDE(s.amount) : ''}" style="width:100px;text-align:right" aria-label="Betrag Teil ${i + 1}"></td>
+          <td class="r"><input type="text" id="sp-amt-${i}" class="sp-amt" inputmode="decimal" value="${s.amount ? (s.amount < 0 ? '-' : '') + amtDE(s.amount) : ''}" style="width:100px;text-align:right" aria-label="Betrag Teil ${i + 1}"></td>
           <td><button type="button" class="icon" data-ed="rmsplit" data-i="${i}" aria-label="Teil entfernen">✕</button></td></tr>`).join('')}
         </tbody></table></div>
+        <p class="muted">Abzüge oder Gutschriften mit Minus eintragen, z. B. Gehalt 3.500,00 und Lohnsteuer -600,00.</p>
         <div class="row spread"><button type="button" data-ed="addsplit">+ Teil hinzufügen</button><span id="ed-rest" class="num"></span></div>
       </div>` : `<div><button type="button" class="linkish" data-ed="split">Auf mehrere Kategorien aufteilen</button></div>`}
     <div class="splits"><div class="row spread"><h3>Belege</h3>
@@ -1719,7 +1720,7 @@ function readTx() {
   e.tags = parseTags(v('ed-tags'));
   e.splits = e.splits.map((s, i) => {
     const c = v('sp-cat-' + i); if (c === undefined) return s;
-    let a; try { a = Math.abs(QIF.amount(v('sp-amt-' + i) || '0')); } catch (err) { a = NaN; }
+    let a; try { a = QIF.amount(v('sp-amt-' + i) || '0'); } catch (err) { a = NaN; }   // mit Vorzeichen: Abzug, Gutschrift
     return { category: c.trim(), memo: v('sp-memo-' + i).trim(), amount: a };
   });
 }
@@ -1727,8 +1728,8 @@ function updateRest() {
   const el = $('#ed-rest'); if (!el || !ED) return;
   let total = 0, sum = 0;
   try { total = Math.abs(QIF.amount($('#ed-amount').value || '0')); } catch (e) { }
-  $$('.sp-amt').forEach(i => { try { sum += Math.abs(QIF.amount(i.value || '0')); } catch (e) { } });
-  const rest = total - sum;
+  $$('.sp-amt').forEach(i => { try { sum += QIF.amount(i.value || '0'); } catch (e) { } });
+  const rest = sum === -total && sum ? 0 : total - sum;   // wie saveTx: Teile mit Vorzeichen der Bank gelten auch
   el.textContent = rest === 0 ? 'Aufteilung stimmt' : (rest > 0 ? 'Noch zu verteilen: ' : 'Zu viel verteilt: ') + money(Math.abs(rest));
   el.className = 'num ' + (rest === 0 ? 'pos' : 'neg');
 }
@@ -1737,11 +1738,13 @@ function saveTx() {
   const e = ED, tr = isTransferKind(e.kind);
   if (!e.acct || !DB.accounts[e.acct]) return toast('Bitte ein Konto wählen.');
   if (!/^\d{4}-\d{2}-\d{2}$/.test(e.date)) return toast('Bitte ein gültiges Datum eingeben.');
-  if (!(e.amount > 0)) return toast('Bitte einen Betrag größer als 0 eingeben.');
+  if (!(e.amount > 0) && !(e.amount === 0 && !tr && e.splitOn)) return toast('Bitte einen Betrag größer als 0 eingeben.');
   if (tr && !e.other) return toast('Bitte das Gegenkonto wählen.');
   if (!tr && e.splitOn) {
-    if (e.splits.some(s => !(s.amount > 0))) return toast('Jeder Teil der Aufteilung braucht einen Betrag.');
-    const sum = e.splits.reduce((a, s) => a + s.amount, 0);
+    if (e.splits.some(s => !Number.isFinite(s.amount) || !s.amount)) return toast('Jeder Teil der Aufteilung braucht einen Betrag.');
+    let sum = e.splits.reduce((a, s) => a + s.amount, 0);
+    // Teile mit dem Vorzeichen eingetragen, wie die Bank sie zeigt (Ausgabe -105 und Pfand +5): gemeint ist die Richtung der Buchung
+    if (sum === -e.amount && sum) { e.splits.forEach(s => s.amount = -s.amount); sum = e.amount; }
     if (sum !== e.amount) return toast(`Die Teile ergeben ${money(sum)}, die Buchung ${money(e.amount)}.`);
   }
   const sign = e.kind === 'out' || e.kind === 'tout' ? -1 : 1, amount = sign * e.amount;
@@ -1789,7 +1792,7 @@ function saveTx() {
   let ruled = null;
   if (!tr && !e.splitOn && !t.category) { const r = ruleFor(t); if (r) { applyRuleTo(r, t); ruled = r; if (t.link) note = ''; } }
   for (const g of t.tags) if (!DB.tags.includes(g)) DB.tags.push(g);
-  for (const c of [t.category, ...t.splits.map(s => s.category)]) if (c && !DB.categories[c]) DB.categories[c] = { name: c, income: amount > 0, desc: '' };
+  for (const [c, a] of [[t.category, amount], ...t.splits.map(s => [s.category, s.amount])]) if (c && !DB.categories[c]) DB.categories[c] = { name: c, income: a > 0, desc: '' };   // Art je Teil
   DB.tags.sort((a, b) => a.localeCompare(b, 'de'));
   DB.tx.sort((a, b) => a.date.localeCompare(b.date) || a.id - b.id);
   const wasNew = !e.id;
@@ -6511,7 +6514,7 @@ function editorClick(t) {
   else if (a === 'unsplit') { ED.splitOn = false; ED.category = (ED.splits[0] && ED.splits[0].category) || ''; ED.splits = []; showDialog(); }
   else if (a === 'addsplit') {
     const rest = ED.amount - ED.splits.reduce((s, x) => s + (x.amount || 0), 0);
-    ED.splits.push({ category: '', memo: '', amount: rest > 0 ? rest : 0 }); showDialog();
+    ED.splits.push({ category: '', memo: '', amount: rest || 0 }); showDialog();   // Rest mit Vorzeichen, auch ein zu viel verteilter Betrag
     const last = $('#sp-cat-' + (ED.splits.length - 1)); if (last) last.focus();
   }
   else if (a === 'rmsplit') { ED.splits.splice(+t.dataset.i, 1); if (ED.splits.length < 1) { ED.splitOn = false; } showDialog(); }
