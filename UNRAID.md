@@ -128,7 +128,11 @@ PDFs müssen echten Text enthalten. Eingescannte Auszüge ohne Texterkennung lan
 - **Zugriff über VPN begrenzen:** In Kontor unter **Einstellungen → Sicherheit** wählen, was Geräte außerhalb des
   Heimnetzes dürfen: voller Zugriff, nur lesen oder gesperrt. Heimnetz sind standardmäßig `192.168.0.0/16` und
   `172.16.0.0/12`; das Unraid-WireGuard (meist `10.253.0.x`) zählt damit als „von außen“. Gespeichert in
-  `appdata/kontor/access.json`, ändern lässt es sich nur aus dem Heimnetz.
+  `appdata/kontor/access.json`, ändern lässt es sich nur aus dem Heimnetz. Ist die Datei beschädigt, bleibt Kontor von
+  außen gesperrt, bis du die Regeln im Heimnetz neu speicherst. Als Heimnetz gelten dann die noch lesbaren Netze, sonst die
+  Vorgaben. Liegt dein Netz nicht darin, z. B. `10.0.0.x`, trage es in die Datei ein und starte den Container neu:
+  `{"remote": "off", "nets": ["10.0.0.0/24"]}` (`off` gesperrt, `read` nur lesen, `full` voller Zugriff). Ganz ohne die Datei
+  gelten die Vorgaben, und von außen ist voller Zugriff möglich.
 - Zwischen Browser und Server läuft die PIN unverschlüsselt über HTTP, solange kein HTTPS davor sitzt.
   Im eigenen Netz ist das vertretbar; mit einem Reverse Proxy (z. B. Nginx Proxy Manager) und HTTPS ist es besser.
 - **Schutz vor fremden Webseiten:** Kontor nimmt Änderungen nur von seiner eigenen Oberfläche an. Eine andere Webseite,

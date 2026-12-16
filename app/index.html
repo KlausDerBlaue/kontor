@@ -666,6 +666,7 @@ function securityForm() {
   const modes = { full: 'Voller Zugriff', read: 'Nur lesen', off: 'Gesperrt' };
   return `<fieldset class="sec"><legend>Sicherheit (für alle Geräte)</legend>
     <p class="muted">Dieses Gerät hat die Adresse <b class="num">${esc(a.ip || '?')}</b> und ${home ? 'zählt zum Heimnetz' : '<b>kommt von außerhalb des Heimnetzes</b>'}.</p>
+    ${a.broken ? '<p class="notice crit">Die gespeicherten Zugriffsregeln (access.json) waren beim Start nicht oder nur zum Teil lesbar. Von außen ist Kontor deshalb gesperrt. Bitte die Auswahl und das Heimnetz prüfen und „Zugriff speichern“.</p>' : ''}
     <div class="field"><span>Zugriff von außerhalb des Heimnetzes, z. B. über VPN</span><div class="seg" role="radiogroup" aria-label="Zugriff von außerhalb">${Object.entries(modes).map(([k, l]) =>
       `<label><input type="radio" name="sec-remote" value="${k}" ${k === (a.remote || 'full') ? 'checked' : ''} ${home ? '' : 'disabled'}><span>${l}</span></label>`).join('')}</div></div>
     <label class="field"><span>Heimnetz, ein Netz pro Zeile</span><textarea id="sec-nets" rows="2" ${home ? '' : 'disabled'}>${esc((a.nets || []).join('\n'))}</textarea></label>
