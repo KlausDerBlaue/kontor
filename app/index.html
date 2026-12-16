@@ -964,7 +964,9 @@ const Store = {
     const ro = Server.readOnly();
     if (ro && this.unsaved()) return true;   // Änderungen, die noch auf den Server müssen, nicht überschreiben
     try { localStorage.setItem(this.KEY, JSON.stringify(d)); this.full = false; if (Server.ok && !ro) this.mark(Server.rev); return true; }
-    catch (e) { this.full = true; if (Server.ok) return true; toast('Speichern fehlgeschlagen: ' + e.message); return false; }
+    catch (e) { this.full = true; if (Server.ok) return true;
+      const j = (d.imports || []).find(x => x.undo); if (j) { delete j.undo; return this.save(d); }   // lieber ohne vollständiges Rückgängig als ohne den Import
+      toast('Speichern fehlgeschlagen: ' + e.message); return false; }
   }
 };
 /* ---------- Institute ----------
@@ -3267,8 +3269,190 @@ function csvPanel() {
     </section>
   </div>`;
 }
+/* ---------- Importe vollständig zurücknehmen ----------
+   Der letzte Import merkt sich, was er geändert hat: neue, ersetzte (Ersetzen-Modus) und veränderte Buchungen
+   (aufgewertete Gegenbuchungen, PayPal-Verknüpfungen, Regeln, Abgleich), Konten (Startbetrag, Bankstand, neu angelegt)
+   und Wertpapiere (Depotbestand). „Rückgängig“ stellt damit den Stand davor wieder her: Angelegte Buchungen gehen immer weg,
+   auch bearbeitete (die Rückfrage nennt ihre Zahl). Bei älteren Buchungen und Konten geht jedes Feld zurück, das der Import
+   geändert hat, außer es wurde seither geändert. Nur der jeweils letzte Import behält dieses Journal: Bei älteren Importen könnten
+   spätere dieselben Buchungen ersetzt oder übernommen haben, dort löscht „Rückgängig“ wie bisher nur die eigenen Buchungen. */
+/* Kennung eines Imports: Zeitstempel, eindeutig auch bei mehreren Importen in derselben Millisekunde (Eingangsordner) */
+function newImpId() { let id = 'i' + Date.now(); while (DB.imports.some(x => x.id === id)) id += 'x'; return id; }
+/* Kurze Prüfsumme (53 Bit), damit das Journal nicht jede Buchung doppelt speichert: Es muss nur erkennen, ob sich etwas geändert hat */
+function jsonHash(o) {
+  const s = JSON.stringify(o) || ''; let a = 0xdeadbeef, b = 0x41c6ce57;
+  for (let i = 0; i < s.length; i++) { const c = s.charCodeAt(i); a = Math.imul(a ^ c, 2654435761); b = Math.imul(b ^ c, 1597334677); }
+  a = Math.imul(a ^ (a >>> 16), 2246822507) ^ Math.imul(b ^ (b >>> 13), 3266489909);
+  b = Math.imul(b ^ (b >>> 16), 2246822507) ^ Math.imul(a ^ (a >>> 13), 3266489909);
+  return (4294967296 * (2097151 & b) + (a >>> 0)).toString(36);
+}
+/* Felder, die nur zusammen stimmen: Umbuchung, Verknüpfung, Kategorie und Aufteilung */
+const LINK_FIELDS = ['transfer', 'link', 'category', 'byRule', 'splits'];
+const sameJson = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+/* Geänderte Felder mit Wert vorher (b) und nachher (a) */
+function fieldDiff(b, a) {
+  const d = {};
+  for (const k of new Set([...Object.keys(b), ...Object.keys(a)])) if (!sameJson(b[k], a[k])) d[k] = { b: b[k], a: a[k] };
+  if (LINK_FIELDS.some(k => d[k])) for (const k of LINK_FIELDS) d[k] = { b: b[k], a: a[k] };
+  return d;
+}
+/* Setzt die Felder auf den Wert vorher zurück, soweit sie seither unverändert sind. Liefert false, wenn etwas stehen blieb */
+function fieldRestore(o, d) {
+  let all = true; const un = k => sameJson(o[k], d[k].a), linkOk = LINK_FIELDS.every(k => !d[k] || un(k));
+  for (const k of Object.keys(d)) {
+    if (LINK_FIELDS.includes(k) ? !linkOk : !un(k)) { all = false; continue; }
+    if (d[k].b === undefined) delete o[k]; else o[k] = JSON.parse(JSON.stringify(d[k].b));
+  }
+  return all;
+}
+/* Alles außer Zuordnung und Konto: Hat der Nutzer an einer Gegenbuchung selbst etwas ergänzt (Notiz, Tag, Beleg)? */
+const noteHash = t => jsonHash(Object.fromEntries(Object.entries(t).filter(([k]) => k !== 'acct' && !LINK_FIELDS.includes(k))));
+/* Gehört die erzeugte Gegenbuchung t noch zu ihrer Quelle q? Bei Aufteilungen zeigt die Quelle nicht zurück */
+const genBelongs = (t, q) => !!q && ((!!t.link && q.link === t.id) || (q.splits || []).some(p => p.transfer === t.acct));
+function journalStart() {
+  return { n: DB.imports.length, tx: new Map(DB.tx.map(t => [t.id, JSON.stringify(t)])),
+    accts: new Map(Object.entries(DB.accounts).map(([k, a]) => [k, JSON.stringify(a)])), sec: JSON.stringify(DB.securities || {}) };
+}
+function journalEnd(j) {
+  const recs = DB.imports.slice(j.n); if (recs.length !== 1) return false;
+  const now = new Map(DB.tx.map(t => [t.id, t])), u = { added: [], removed: [], changed: [], accounts: [], base: {} };
+  for (const [id, b] of j.tx) { const t = now.get(id); if (!t) u.removed.push(JSON.parse(b)); else if (JSON.stringify(t) !== b) u.changed.push({ id, n: noteHash(t), d: fieldDiff(JSON.parse(b), JSON.parse(JSON.stringify(t))) }); }
+  for (const t of DB.tx) if (!j.tx.has(t.id)) u.added.push([t.id, jsonHash(t)]);
+  for (const [k, a] of Object.entries(DB.accounts)) { const b = j.accts.get(k); if (!b) u.accounts.push({ name: k, h: jsonHash(a) }); else if (b !== JSON.stringify(a)) u.accounts.push({ name: k, d: fieldDiff(JSON.parse(b), JSON.parse(JSON.stringify(a))) }); }
+  // Erzeugte Gegenbuchungen, die schon vor dem Import nicht mehr zu ihrer Quelle gehörten: eigenständig, kommen immer zurück
+  const pre = id => { const b = j.tx.get(id); return b && JSON.parse(b); };
+  u.loose = [...u.removed, ...u.changed].map(x => pre(x.id)).filter(t => t.gen && !genBelongs(t, pre(t.gen))).map(t => t.id);
+  // Konten, in die „Rückgängig“ Buchungen zurückholt: Werden sie bis dahin gelöscht, legt es sie wieder an
+  for (const k of new Set(u.removed.map(t => t.acct))) if (j.accts.has(k)) u.base[k] = JSON.parse(j.accts.get(k));
+  const sb = JSON.parse(j.sec), sa = DB.securities || {}, secs = [];
+  for (const k of new Set([...Object.keys(sb), ...Object.keys(sa)])) if (JSON.stringify(sb[k]) !== JSON.stringify(sa[k])) secs.push({ isin: k, before: sb[k] || null, after: JSON.stringify(sa[k] || null) });
+  if (secs.length) u.secs = secs;
+  if (!u.added.length && !u.removed.length && !u.changed.length && !u.accounts.length && !u.secs) return false;   // nichts geändert: das Journal davor gilt weiter
+  for (const r of DB.imports) delete r.undo;   // nur der letzte Import behält sein Journal (Speicherbedarf, Reihenfolge)
+  recs[0].undo = u;
+  return true;
+}
+/* Die Importfunktionen tragen den Import ein und warten erst danach (Ablage der Datei im Archiv). Das Journal wird
+   deshalb gleich nach dem synchronen Teil geschlossen: Was ein anderer Import während des Wartens ändert, gehört nicht dazu. */
+const withJournal = fn => function (...args) {
+  const j = journalStart();
+  let res;
+  try { res = fn.apply(this, args); return res; }
+  finally { if (journalEnd(j) && !(res && typeof res.then === 'function')) save(); }   // async Importe speichern danach selbst
+};
+/* Konto, Kategorie oder Tag umbenannt: die Namen im Journal ziehen mit, und der neue Name allein zählt nicht als Bearbeitung */
+const journalNames = (kind, fn, mapper) => function (...args) {
+  const u = (DB.imports.find(x => x.undo) || {}).undo; if (!u) return fn.apply(this, args);
+  const map = mapper(...args), byId = new Map(DB.tx.map(t => [t.id, t]));
+  const tx = u.added.filter(([id, h]) => byId.has(id) && jsonHash(byId.get(id)) === h), ac = u.accounts.filter(a => a.h && DB.accounts[a.name] && jsonHash(DB.accounts[a.name]) === a.h);
+  const ch = u.changed.filter(c => byId.has(c.id) && noteHash(byId.get(c.id)) === c.n);
+  const res = fn.apply(this, args), keys = { acct: ['acct', 'transfer'], cat: ['category'], tag: ['tags'] }[kind];
+  const val = v => Array.isArray(v) ? [...new Set(v.map(map).filter(Boolean))] : v ? map(v) : v, one = o => { for (const k of keys) if (o && o[k]) o[k] = val(o[k]); };
+  for (const t of u.removed) { one(t); (t.splits || []).forEach(one); }
+  for (const { d } of u.changed) {
+    for (const k of keys) if (d[k]) for (const w of ['b', 'a']) if (d[k][w]) d[k][w] = val(d[k][w]);
+    if (d.splits) for (const w of ['b', 'a']) (d.splits[w] || []).forEach(one);
+  }
+  if (kind === 'acct') {
+    for (const a of u.accounts) a.name = map(a.name);
+    u.base = Object.fromEntries(Object.entries(u.base).map(([k, a]) => [map(k), Object.assign(a, { name: map(k) })]));
+    // Stückzahl-Angleichungen hängen am Depotnamen; mitziehen, wenn der Bestand selbst mitgezogen ist
+    const fix = (o, cur) => { if (o && o.fix) o.fix = Object.fromEntries(Object.entries(o.fix).map(([k, v]) => [cur.fix && !(k in cur.fix) && map(k) in cur.fix ? map(k) : k, v])); return o; };
+    for (const x of u.secs || []) { const cur = (DB.securities || {})[x.isin]; if (cur) { fix(x.before, cur); x.after = JSON.stringify(fix(JSON.parse(x.after), cur)); } }
+  }
+  for (const a of tx) a[1] = jsonHash(byId.get(a[0]));
+  for (const c of ch) c.n = noteHash(byId.get(c.id));
+  for (const a of ac) a.h = jsonHash(DB.accounts[a.name]);
+  return res;
+};
+const acctInUse = (n, file) => DB.tx.some(t => t.acct === n || t.transfer === n || (t.splits || []).some(s => s.transfer === n))
+  || (DB.groups || []).some(g => g.accts.includes(n)) || (DB.loans || []).some(l => l.acct === n)
+  || (DB.rules || []).some(r => r.acct === n || r.transfer === n) || (DB.contracts || []).some(c => c.acct === n)
+  || (DB.statements || []).some(x => x.acct === n && x.name !== file);
+/* Wie viele Buchungen aus diesem Import wurden seither bearbeitet? Nur bekannt, solange er sein Journal hat */
+function importEdited(rec) {
+  if (!rec || !rec.undo) return 0;
+  const byId = new Map(DB.tx.map(t => [t.id, t]));
+  return rec.undo.added.filter(([id, h]) => byId.has(id) && jsonHash(byId.get(id)) !== h).length;
+}
+function undoImport(id) {
+  const rec = DB.imports.find(x => x.id === id); if (!rec) return;
+  const u = rec.undo, out = { removed: 0, restored: 0, kept: 0 }, touched = new Set(), back = new Set(), n0 = DB.tx.length;
+  // Die Buchungen des Imports, auch bearbeitete, samt der Gegenbuchungen, die Kontor zu ihnen erzeugt hat und die noch zu ihnen gehören
+  const own = u ? new Set(u.added.map(([i]) => i)) : null, gone = new Map(DB.tx.filter(t => own ? own.has(t.id) : t.imp === id).map(t => [t.id, t]));
+  const genOf = t => { const q = t.gen && gone.get(t.gen); return !!q && t.transfer === q.acct && (!t.link || t.link === q.id); };
+  DB.tx = DB.tx.filter(t => !gone.has(t.id) && !genOf(t)); out.removed = n0 - DB.tx.length;
+  const byId = new Map(DB.tx.map(t => [t.id, t]));
+  if (u) {
+    const plain = new Set();   // Buchungen, an denen der Nutzer selbst nichts ergänzt hat
+    const needAcct = n => { if (!DB.accounts[n] && u.base[n]) { DB.accounts[n] = u.base[n]; back.add(n); ensureInstitutes(DB); } return !!DB.accounts[n]; };
+    const hasSource = t => u.loose.includes(t.id) || genBelongs(t, byId.get(t.gen));
+    for (const c of u.changed) { const t = byId.get(c.id); if (!t) continue; touched.add(t.id); if (noteHash(t) === c.n) plain.add(t.id); if (fieldRestore(t, c.d)) out.restored++; else out.kept++; }
+    for (const t of u.removed.slice().sort((a, b) => !!a.gen - !!b.gen)) {   // erzeugte Gegenbuchungen zuletzt, nach ihrer Quelle
+      if (byId.has(t.id) || (t.gen && !hasSource(t)) || !needAcct(t.acct)) continue;
+      DB.tx.push(t); byId.set(t.id, t); touched.add(t.id); out.restored++;
+    }
+    for (const i of touched) {
+      const t = byId.get(i);
+      if (!t.gen || hasSource(t)) continue;
+      // Die Quelle ist seither anders zugeordnet: Die erzeugte Gegenbuchung wird nicht mehr gebraucht, außer der Nutzer hat etwas ergänzt
+      if (plain.has(i) && !t.category && !(t.splits || []).length && (!t.transfer || t.link === t.gen || !byId.has(t.link))) { DB.tx = DB.tx.filter(x => x !== t); byId.delete(i); gone.set(i, t); }
+      else delete t.gen;
+    }
+  } else for (const { undo: w } of DB.imports) if (w) {   // Das Journal des letzten Imports darf Buchungen dieses Imports nicht zurückholen
+    const weg = new Set([...gone.keys(), ...w.removed.filter(t => t.imp === id).map(t => t.id)]);
+    w.removed = w.removed.filter(t => !weg.has(t.id) && !weg.has(t.gen));
+    for (const c of w.changed) if (c.d.imp && c.d.imp.b === id && byId.has(c.id)) w.added.push([c.id, jsonHash(byId.get(c.id))]);   // vom letzten Import übernommen
+    w.changed = w.changed.filter(c => !(c.d.imp && c.d.imp.b === id));
+  }
+  // Verknüpfungen mit entfernten Buchungen lösen, und bei zurückgeholten die, die seither nur noch von einer Seite gelten
+  for (const t of DB.tx) {
+    if (t.gen && gone.has(t.gen)) delete t.gen;
+    if (t.link && (gone.has(t.link) || touched.has(t.id))) {
+      const o = byId.get(t.link);
+      if (!o || o.link !== t.id) { delete t.link; t.transfer = null; t.category = ''; delete t.byRule; }
+    }
+    if (!touched.has(t.id)) continue;   // kein Verweis auf ein Konto, das der Nutzer seither gelöscht hat
+    if (t.transfer && !DB.accounts[t.transfer]) t.transfer = null;
+    for (const p of t.splits || []) if (p.transfer && !DB.accounts[p.transfer]) p.transfer = null;
+  }
+  if (u) {
+    for (const a of u.accounts) {
+      const cur = DB.accounts[a.name]; if (!cur || back.has(a.name)) continue;
+      if (a.d) { if (!fieldRestore(cur, a.d)) out.kept++; continue; }
+      if (jsonHash(cur) !== a.h || acctInUse(a.name, rec.file)) continue;   // neues Konto, seither bearbeitet oder benutzt
+      // Den Kontoauszug, den dieser Import abgelegt hat, mit entfernen (die Datei bleibt im Archiv des Servers)
+      DB.statements = (DB.statements || []).filter(x => x.acct !== a.name);
+      delete DB.accounts[a.name]; if (UI.f.acct === a.name) UI.f.acct = '';
+    }
+    // Depotbestand: Stückzahl-Angleichung (fix) und Name zurück; den Kurs nur, wenn ihn seither kein Kursabruf erneuert hat
+    for (const x of u.secs || []) {
+      const cur = (DB.securities || {})[x.isin], aft = JSON.parse(x.after) || {}, bef = x.before || {};
+      if (!cur) continue;
+      if (!x.before && JSON.stringify(cur) === x.after) { delete DB.securities[x.isin]; continue; }
+      if (JSON.stringify(cur.name) === JSON.stringify(aft.name)) { if (bef.name === undefined) delete cur.name; else cur.name = bef.name; }
+      // Stückzahl-Angleichung je Depot: nur die Einträge zurück, die der Import gesetzt hat und die seither unverändert sind
+      const fa = aft.fix || {}, fb = bef.fix || {};
+      for (const d of new Set([...Object.keys(fa), ...Object.keys(fb)])) {
+        if (fa[d] === fb[d]) continue;
+        const now = (cur.fix || {})[d];
+        if (now !== fa[d]) { out.kept++; continue; }
+        if (fb[d] === undefined) delete cur.fix[d]; else (cur.fix = cur.fix || {})[d] = fb[d];
+      }
+      if (cur.fix && !Object.keys(cur.fix).length && !bef.fix) delete cur.fix;
+      if (JSON.stringify(cur.quote) === JSON.stringify(aft.quote) && cur.fetched === aft.fetched) {
+        if (bef.quote === undefined) delete cur.quote; else cur.quote = bef.quote;
+        if (bef.fetched === undefined) delete cur.fetched; else cur.fetched = bef.fetched;
+      }
+    }
+  }
+  DB.tx.sort((a, b) => a.date.localeCompare(b.date) || a.id - b.id);
+  DB.imports = DB.imports.filter(x => x.id !== id);
+  return out;
+}
 async function commitCSV(stArg, opts = {}) {
   const st = stArg || UI.csv; if (!st || !st.acct) return;
+  if (st.acct !== '__new' && !DB.accounts[st.acct]) return toast('Das Zielkonto gibt es nicht mehr. Bitte oben ein anderes wählen.');
   if (st.acct === '__new') {
     const name = (st.newName || '').trim();
     if (!name) return toast('Bitte einen Namen für das neue Konto eingeben.');
@@ -3281,7 +3465,7 @@ async function commitCSV(stArg, opts = {}) {
   } else if (st.meta.iban && st.saveIban !== false && (DB.accounts[st.acct].iban || '').replace(/\s/g, '') !== st.meta.iban) {
     DB.accounts[st.acct].iban = st.meta.iban;
   }
-  const r = csvTx(st), fresh = r.tx.filter(t => !(t.dup && st.skipDup)), impId = 'i' + Date.now(), added = [];
+  const r = csvTx(st), fresh = r.tx.filter(t => !(t.dup && st.skipDup)), impId = newImpId(), added = [];
   // Ersetzen-Modus: vorhandene Buchungen im Zeitraum entfernen; Quellen von Umbuchungen merken
   const sources = []; let removedN = 0;
   if (st.replace && r.tx.length) {
@@ -3452,7 +3636,7 @@ async function commitHold(stArg, opts = {}) {
     DB.accounts[name] = { name, type: 'Port', opening: 0, desc: '', iban: '', number: h.number, inactive: false };
     ensureInstitutes(DB); acct = name;
   }
-  const plan = holdPlan(Object.assign({}, st, { hold: Object.assign({}, h, { acct }) })), impId = 'i' + Date.now();
+  const plan = holdPlan(Object.assign({}, st, { hold: Object.assign({}, h, { acct }) })), impId = newImpId();
   let nNew = 0, nFix = 0;
   DB.securities = DB.securities || {};
   for (const p of plan) {
@@ -3621,7 +3805,7 @@ async function commitPP(stArg, opts = {}) {
     DB.accounts[name] = { name, type: 'Bank', opening: plan.start || 0, desc: 'PayPal', iban: '', number: '', inactive: false };
     ensureInstitutes(DB); acct = name;
   }
-  const keys = new Set(DB.tx.map(t => t.key)), impId = 'i' + Date.now(), added = [], used = new Set();
+  const keys = new Set(DB.tx.map(t => t.key)), impId = newImpId(), added = [], used = new Set();
   let linked = 0;
   for (const t of plan.tx) {
     if (keys.has(t.key)) continue;
@@ -3630,6 +3814,7 @@ async function commitPP(stArg, opts = {}) {
   }
   const ruled = applyRules(added.filter(n => n.pp === 'pay')).length;
   for (const n of added) if (n.pp !== 'pay') { const m = ppBankMatch(n, acct, used); if (m) { used.add(m.id); ppLink(n, m); linked++; } }
+  dedupeTransfers(DB);   // gleich hier statt erst beim nächsten Laden, damit „Rückgängig“ es mit zurücknimmt
   DB.tx.sort((a, b) => a.date.localeCompare(b.date) || a.id - b.id);
   DB.imports.push({ id: impId, file: st.file, date: new Date().toISOString(), count: added.length });
   await archiveImported(st, acct);
@@ -3751,7 +3936,7 @@ async function commitTR(stArg, opts = {}) {
     }
     DB.tx = DB.tx.filter(t => !gone.has(t.id));
   }
-  const plan = trPlan(st), keys = new Set(DB.tx.map(t => t.key)), impId = 'i' + Date.now(), byIdx = {}, added = [];
+  const plan = trPlan(st), keys = new Set(DB.tx.map(t => t.key)), impId = newImpId(), byIdx = {}, added = [];
   plan.tx.forEach((t, i) => {
     if (keys.has(t.key)) return;
     const nt = { id: ++DB.seq, imp: impId, key: t.key, acct: t.side === 'cash' ? cashA : depA, date: t.date, amount: t.amount, payee: t.payee, memo: t.memo,
@@ -3965,7 +4150,7 @@ async function fintsSubmit() {
   }
 }
 function fintsImport() {
-  const e = ED, r = e.sess.result, i = DB.institutes[e.inst], impId = 'i' + Date.now(), added = [], lines = [];
+  const e = ED, r = e.sess.result, i = DB.institutes[e.inst], impId = newImpId(), added = [], lines = [];
   let upgraded = 0;
   for (const acc of r.accounts) {
     const target = e.map[acc.iban || acc.number]; if (!target || !DB.accounts[target]) continue;
@@ -5882,7 +6067,7 @@ function qifUnknownTargets(r) {
 }
 function commitImport() {
   const p = UI.pending; if (!p) return;
-  const r = p.parsed, impId = 'i' + Date.now();
+  const r = p.parsed, impId = newImpId();
   if (r.tx.some(t => !t.acct)) return toast('Bitte zuerst das Zielkonto wählen.');
   // Konten, deren Stand laut Bank vor dem Import stimmt: Startbetrag danach so anpassen, dass er weiter stimmt
   const keep = [...new Set(r.tx.filter(t => !qifSkip(r, t)).map(t => t.acct))].map(n => DB.accounts[n])
@@ -6485,9 +6670,13 @@ document.addEventListener('click', e => {
   else if (t.id === 'imp-go') commitImport();
   else if (t.id === 'imp-cancel') { UI.pending = null; render(); }
   else if (t.dataset.undo) {
-    const id = t.dataset.undo, before = DB.tx.length;
-    DB.tx = DB.tx.filter(x => x.imp !== id); DB.imports = DB.imports.filter(x => x.id !== id);
-    save(); render(); toast(`${before - DB.tx.length} Buchungen entfernt.`);
+    const rec = DB.imports.find(x => x.id === t.dataset.undo), n = importEdited(rec);
+    t.closest('td').innerHTML = `<span>${rec && rec.undo ? 'Import zurücknehmen?' + (n ? ` ${n === 1 ? 'Eine Buchung daraus wurde' : n + ' Buchungen daraus wurden'} seither bearbeitet und ${n === 1 ? 'geht' : 'gehen'} mit verloren.` : '') : 'Nur die Buchungen dieses Imports löschen? Vollständig zurücknehmen lässt sich dieser Import nicht mehr.'}</span> <button class="danger" data-undo-yes="${esc(t.dataset.undo)}">Ja</button> <button data-undo-no="1">Abbrechen</button>`;
+  }
+  else if (t.dataset.undoNo) render();
+  else if (t.dataset.undoYes) {
+    const o = undoImport(t.dataset.undoYes); save(); render();
+    if (o) toast(`${o.removed} Buchungen entfernt${o.restored ? `, ${o.restored} wiederhergestellt` : ''}.${o.kept ? ` ${o.kept === 1 ? 'Ein älterer Eintrag behält, was du seither daran geändert hast.' : o.kept + ' ältere Einträge behalten, was du seither daran geändert hast.'}` : ''}`, null, o.kept ? 9000 : 5000);
   }
   else if (t.id === 'backup') downloadBackup();
   else if (t.id === 'wipe') {
@@ -6570,6 +6759,15 @@ document.addEventListener('drop', e => { if (e.dataTransfer) readFiles(e.dataTra
 
 window.addEventListener('hashchange', () => { render(); window.scrollTo(0, 0); });
 window.FM = { importText, QIF, buildExport, csvText }; // für Tests
+// Importe mit Journal, damit „Rückgängig“ unter „Bisherige Importe“ alles zurücknimmt
+commitCSV = withJournal(commitCSV); commitHold = withJournal(commitHold); commitPP = withJournal(commitPP);
+commitTR = withJournal(commitTR); fintsImport = withJournal(fintsImport); commitImport = withJournal(commitImport);
+renameAccount = journalNames('acct', renameAccount, (from, to) => n => n === from ? to : n === to ? to + ' (gelöscht)' : n);   // der neue Name war frei: im Journal meint er ein gelöschtes Konto
+renameCategory = journalNames('cat', renameCategory, (from, to) => c => c === from ? to : c.startsWith(from + ':') ? to + c.slice(from.length) : c);
+mergeCategory = journalNames('cat', mergeCategory, (from, to) => c => c === from ? to : c);
+deleteCategory = journalNames('cat', deleteCategory, name => c => c === name ? '' : c);
+renameTag = journalNames('tag', renameTag, (from, to) => g => g === from ? to : g);
+deleteTag = journalNames('tag', deleteTag, name => g => g === name ? '' : g);
 render();
 Server.boot();
 </script>
