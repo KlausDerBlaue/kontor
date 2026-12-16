@@ -854,8 +854,8 @@ const Server = {
     if (await Profile.load()) DB = ensureModel(Store.load());
     Profile.apply();
     let j;
-    try { const r = await fetch('api/data', { cache: 'no-store' }); if (!r.ok) throw new Error('HTTP ' + r.status); j = await r.json(); }
-    catch (e) { toast('Server erreicht, aber die Daten ließen sich nicht laden: ' + e.message); return; }
+    try { const r = await fetch('api/data', { cache: 'no-store' }); if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || 'HTTP ' + r.status); j = await r.json(); }
+    catch (e) { toast('Server erreicht, aber die Daten ließen sich nicht laden: ' + e.message, null, 30000); return; }
     this.ok = true; this.rev = j.rev;
     await this.loadAccess();
     fetch('api/backups', { cache: 'no-store' }).then(r => r.ok ? r.json() : null).then(b => { this.backups = b; if (b && location.hash === '#konten') render(); }).catch(() => { });
@@ -910,14 +910,16 @@ const Server = {
         toast('Auf dem Server liegt ein neuerer Stand, vermutlich von einem anderen Gerät. Deine letzte Änderung ist nur in diesem Browser. Nach dem Neuladen wählst du, welcher Stand gilt.', { label: 'Neu laden', run: () => location.reload() }, 60000);
         return;
       }
-      if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || 'HTTP ' + r.status);
+      if (!r.ok) { const m = (await r.json().catch(() => ({}))).error, err = new Error(m || 'HTTP ' + r.status); err.server = !!m; throw err; }
       this.rev = (await r.json()).rev;
       Store.mark(this.pending && !Store.full ? this.rev : null);
       if (this.failed) { this.failed = false; updateFoot(); toast('Server wieder erreichbar, alles gespeichert.'); }
     } catch (e) {
       if (!this.pending) this.pending = d;
-      if (!this.failed) { this.failed = true; updateFoot(); toast('Server nicht erreichbar. Änderungen bleiben vorerst in diesem Browser, ich versuche es weiter.', null, 8000); }
-      setTimeout(() => this.push(), 15000);
+      // Hat der Server abgelehnt (z. B. Datendatei beschädigt), seltener erneut versuchen; die Meldung kommt, sobald sich der Grund ändert
+      const why = e.server ? e.message : 'net';
+      if (this.failed !== why) { this.failed = why; updateFoot(); toast(e.server ? `Speichern auf dem Server abgelehnt: ${e.message} Änderungen bleiben vorerst in diesem Browser.` : 'Server nicht erreichbar. Änderungen bleiben vorerst in diesem Browser, ich versuche es weiter.', null, e.server ? 30000 : 8000); }
+      clearTimeout(this.retry); this.retry = setTimeout(() => this.push(), e.server ? 120000 : 15000);   // nur eine Wiederholung zugleich
     } finally {
       this.busy = false;
       if (this.again) { this.again = false; this.push(); }
@@ -940,7 +942,7 @@ function updateFoot() {
   const el = document.querySelector('.foot'); if (!el) return;
   el.textContent = !Server.ok ? 'Prototyp. Daten bleiben in diesem Browser.'
     : Server.conflict ? 'Neuerer Stand auf dem Server. Bitte neu laden.'
-    : Server.failed ? 'Server nicht erreichbar. Änderungen nur in diesem Browser.'
+    : Server.failed ? (Server.failed === 'net' ? 'Server nicht erreichbar.' : 'Server speichert nicht.') + ' Änderungen nur in diesem Browser.'
     : 'Daten liegen auf deinem Server.';
 }
 window.addEventListener('beforeunload', e => { if (Server.pending || Server.busy) { e.preventDefault(); e.returnValue = ''; } });
