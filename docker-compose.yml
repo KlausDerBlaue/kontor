@@ -10,6 +10,8 @@ services:
       - /mnt/user/appdata/kontor:/data
       - /mnt/user/finanzen/eingang:/eingang
     environment:
-      - APP_PASSWORD=bitte-aendern
+      # Leer: ohne Anmeldung, aus dem Internet gesperrt. Ein Passwort lässt sich auch später in Kontor
+      # unter Einstellungen → Sicherheit einrichten. Vor einer Portfreigabe unbedingt eins setzen.
+      - APP_PASSWORD=
       - FINTS_PRODUCT_ID=
       - TZ=Europe/Berlin

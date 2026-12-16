@@ -672,7 +672,7 @@ function securityForm() {
     <p class="muted">„Nur lesen“: ansehen ja, aber keine Änderungen und keine Bankabrufe. „Gesperrt“: Kontor antwortet von außen gar nicht. Das WireGuard-VPN von Unraid vergibt meist Adressen 10.253.0.x, die nicht zum Heimnetz gehören. Ein VPN der Fritzbox nutzt dagegen oft Adressen aus dem Heimnetz und lässt sich so nicht unterscheiden.${home ? '' : ' Ändern lässt sich das nur aus dem Heimnetz.'}</p>
     <div class="row"><button type="button" id="sec-access-save" ${home ? '' : 'disabled'}>Zugriff speichern</button></div>
     <h3>Passwort</h3>
-    ${a.auth ? '<label class="field"><span>Bisheriges Passwort</span><input type="password" id="sec-pw-old" autocomplete="current-password"></label>' : '<p class="muted">Bisher ist keine Anmeldung eingerichtet: Jeder im Netz kann Kontor öffnen.</p>'}
+    ${a.auth ? '<label class="field"><span>Bisheriges Passwort</span><input type="password" id="sec-pw-old" autocomplete="current-password"></label>' : '<p class="muted">Bisher ist keine Anmeldung eingerichtet: Jeder im Heimnetz kann Kontor öffnen. Adressen aus dem Internet sind gesperrt, für VPN gilt die Einstellung oben.</p>'}
     <label class="field"><span>Neues Passwort, mindestens 8 Zeichen</span><input type="password" id="sec-pw-new" autocomplete="new-password"></label>
     <label class="field"><span>Neues Passwort wiederholen</span><input type="password" id="sec-pw-new2" autocomplete="new-password"></label>
     <div class="row"><button type="button" id="sec-pw-save">Passwort ${a.auth ? 'ändern' : 'einrichten'}</button></div>
