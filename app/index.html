@@ -2614,6 +2614,7 @@ function loanMissing(e) {
   if (ann && Number.isNaN(e.balance)) m.push(['lo-balance', 'Restschuld (nicht lesbar)']);
   if (ann && e.balance != null && !Number.isNaN(e.balance) && !e.balanceDate) m.push(['lo-baldate', 'Stand am (Datum zur Restschuld)']);
   if (ann && e.fixedUntil && !/^\d{4}-\d{2}-\d{2}$/.test(e.fixedUntil)) m.push(['lo-fixed', 'Zinsbindung bis (kein gültiges Datum)']);
+  if (ann && e.acct && e.direction !== 'claim' && e.bankInterest && !/^\d{4}-\d{2}-\d{2}$/.test(e.bankInterest)) m.push(['lo-bankint', 'Bank bucht Zinsen selbst, ab (kein gültiges Datum)']);
   (e.extras || []).forEach((x, i) => { if (Number.isNaN(x.amount)) m.push(['lx-amt-' + i, `Betrag in Zeile ${i + 1} (nicht lesbar)`]); });
   return m;
 }
@@ -2642,6 +2643,8 @@ function loanForm() {
       <label class="field"><span>Kreditkonto (aus dem Import)</span><select id="lo-acct"><option value="">keins</option>${Object.keys(DB.accounts).sort((a, b) => a.localeCompare(b, 'de')).map(a => `<option value="${esc(a)}" ${a === e.acct ? 'selected' : ''}>${esc(a)}</option>`).join('')}</select></label>
       ${e.acct ? '' : `<label class="field"><span>Zahlungen erkennen am Text</span><input type="text" id="lo-match" list="payeelist" value="${esc(e.match)}" placeholder="optional"></label>`}
       ${e.acct ? `<p class="muted field wide">Das Konto „${esc(e.acct)}“ wird hier als Kredit geführt und erscheint nicht mehr bei den Konten. Eingänge auf dem Konto zählen als Raten${ann ? '' : ' bzw. Rückzahlungen'}. ${ann ? 'Trag die Restschuld laut Bank mit Datum ein, dann rechnet der Plan ab diesem Stand.' : ''}</p>` : ''}
+      ${e.acct && ann && e.direction !== 'claim' ? `<label class="field"><span>Bank bucht Zinsen selbst, ab</span><input type="date" id="lo-bankint" value="${esc(e.bankInterest)}"></label>
+      <p class="muted field wide">Nur ausfüllen, wenn im Kreditkonto eigene Zinsbuchungen stehen. Ohne Datum zählt Kontor diese Zinsen doppelt: gebucht und aus der Rate geschätzt. Trage den Beginn des Zeitraums ein, für den die erste Zinsbuchung gilt, nicht den Tag der Buchung. Bei Jahreszinsen für 2026 ist das der 01.01.2026. Ab diesem Monat zählen nur die gebuchten Zinsen, davor schätzt Kontor.</p>` : ''}
       <label class="field wide"><span>Notiz</span><input type="text" id="lo-note" value="${esc(e.note)}"></label>
     </div>
     <div class="splits">
@@ -2672,6 +2675,7 @@ function readLoan() {
   const newAcct = v('lo-acct') || '';
   if (v('lo-match') !== undefined) e.match = v('lo-match').trim();
   e.acctChanged = newAcct !== e.acct; e.acct = newAcct;
+  const bi = $('#lo-bankint'); if (bi) e.bankInterest = bi.value;
   if (v('lo-rate') !== undefined) {
     e.rate = parseFloat((v('lo-rate') || '0').replace(',', '.')) || 0;
     e.interval = v('lo-interval'); e.payment = amt(v('lo-payment')); e.years = v('lo-years');
@@ -2764,7 +2768,7 @@ function suggestContracts() {
 function newLoan(extra) {
   return Object.assign({ id: 'l' + Date.now() + Math.floor(Math.random() * 1000), name: '', kind: 'annuity', direction: 'debt', lender: '',
     principal: 0, start: TODAY, rate: 0, payment: 0, interval: 'monthly', fixedUntil: '', extraPct: 5,
-    balance: null, balanceDate: '', match: '', acct: '', note: '', extras: [] }, extra || {});
+    balance: null, balanceDate: '', match: '', acct: '', bankInterest: '', note: '', extras: [] }, extra || {});
 }
 function annuity(principal, ratePct, years, per = 1) {
   const n = Math.round(years * 12 / per), r = ratePct / 100 / 12 * per;
@@ -2843,7 +2847,11 @@ const SAVE_CAT = 'Sparen';
 const isLoanAcct = n => !!loanOfAcct(n) || (DB.accounts[n] || {}).type === 'Oth L';
 const isSaveAcct = n => { const a = DB.accounts[n]; return !!a && SAVE_TYPES.has(a.type) && !loanOfAcct(n); };
 const isSpendAcct = n => !!DB.accounts[n] && !isSaveAcct(n) && !isLoanAcct(n);
-function wealthCtx() {
+/* Gelten am Tag date die Zinsen, die die Bank selbst im Kreditkonto bucht? Ab dem Monat, der am Kredit eingetragen ist, ohne date: überhaupt
+   einmal. Ist das Konto inaktiv, zählen seine Buchungen nirgends mit, dann wird weiter geschätzt. */
+const bankInterest = (l, date) => !!(l && l.bankInterest && (!date || date.slice(0, 7) >= l.bankInterest.slice(0, 7)) && l.kind !== 'private' && l.direction !== 'claim' && DB.accounts[l.acct] && !DB.accounts[l.acct].inactive);
+/* estimate: Zinsen immer aus der Rate schätzen, für Ansichten ohne die Buchungen der Kreditkonten (Geldfluss) */
+function wealthCtx(estimate) {
   const plans = new Map(), matchers = (DB.loans || []).filter(l => l.match && !l.acct).map(l => [l, l.match.toLowerCase()]);
   const byAcct = new Map((DB.loans || []).filter(l => l.acct).map(l => [l.acct, l]));
   const matchLoan = t => {
@@ -2883,6 +2891,7 @@ function wealthCtx() {
        nach. Teile mit Zins-Kategorie kommen zuerst. key: Buchung und Split-Teil, wie txParts sie zählt. */
     interest(l, date, amt, key) {
       if (!l || l.kind === 'private' || l.direction === 'claim' || !(l.rate > 0)) return 0;
+      if (!estimate && bankInterest(l, date)) return 0;
       const p = scanned().get(l.id), mo = date.slice(0, 7), list = p && p.months[mo];
       if (key == null || !list || !list.some(e => e.key === key)) return Math.max(0, Math.min(amt, monthZ(l, mo, date)));
       if (!p.share[mo]) {
@@ -2908,7 +2917,7 @@ function wealthCtx() {
 }
 /* Teile einer Buchung nach Art: in, out (mit Kategorie), save (Sparen/Entnahme, to = Ziel), tilg (Tilgung/Kreditaufnahme), x (neutrale Umbuchung) */
 function txParts(t, ctx) {
-  const A = t.acct, spend = isSpendAcct(A), out = [];
+  const A = t.acct, spend = isSpendAcct(A), out = [], own = spend ? null : loanOfAcct(A), booked = bankInterest(own, t.date);
   const parts = t.splits && t.splits.length ? t.splits.map(x => ({ transfer: x.transfer, cat: x.category, amount: x.amount })) : [{ transfer: t.transfer, cat: t.category, amount: t.amount }];
   let i = -1;   // Index des Teils, für die Verteilung der Monatszinsen
   const rate = (l, amount, cat, to) => {
@@ -2935,6 +2944,8 @@ function txParts(t, ctx) {
     const l = spend && q.amount < 0 ? ctx.matchLoan(t) : null;
     if (l) { if (l.direction === 'claim') out.push({ kind: 'save', amount: q.amount, to: l.name }); else rate(l, q.amount, q.cat, l.name); continue; }
     out.push({ kind: q.amount >= 0 ? 'in' : 'out', amount: q.amount, cat: q.cat });
+    // Zinsen und Gebühren im Kreditkonto erhöhen die Schuld. Die Rate zählt dort voll als Tilgung, also geht dieser Teil wieder ab.
+    if (booked && !(q.cat && XFER_ONLY.test(q.cat))) out.push({ kind: 'tilg', amount: -q.amount, to: own.name, charge: true });
   }
   return out;
 }
@@ -5103,7 +5114,7 @@ Views.kategorien = () => {
       if (fl.kind === 'x') continue;
       if (fl.kind === 'save' || fl.kind === 'tilg') {
         const k = fl.kind + '\u0000' + fl.to, w = wealth[k] || (wealth[k] = { kind: fl.kind, to: fl.to, paid: 0, back: 0 });
-        if (fl.amount < 0) w.paid -= fl.amount; else w.back += fl.amount;
+        if (fl.amount < 0 || fl.charge) w.paid -= fl.amount; else w.back += fl.amount;   // gebuchte Zinsen mindern die Tilgung, sind aber kein neuer Kredit
         continue;
       }
       const g = fl.amount >= 0 ? groups.in : groups.out;
@@ -5113,6 +5124,7 @@ Views.kategorien = () => {
       g[top].subs[name] = (g[top].subs[name] || 0) + Math.abs(fl.amount);
     }
   }
+  for (const w of Object.values(wealth)) if (w.paid < 0) { w.back -= w.paid; w.paid = 0; }
   const block = (g, cls, title) => {
     const e = Object.entries(g).sort((a, b) => b[1].total - a[1].total);
     const sum = e.reduce((s, [, v]) => s + v.total, 0);
@@ -5154,7 +5166,7 @@ const FLOW_TOP_IN = 5, FLOW_TOP_OUT = 8;
 const FLOW_KINDS = { in: 'Einnahme', x: 'Umbuchung', out: 'Ausgabe', save: 'Sparen', tilg: 'Tilgung', keep: 'Geblieben', res: 'Aus dem Bestand' };
 function flowData(period) {
   const act = new Set(Object.values(DB.accounts).filter(a => !a.inactive && !loanOfAcct(a.name)).map(a => a.name));
-  const cat = {}, xfer = {}, ext = {}, ctx = wealthCtx();
+  const cat = {}, xfer = {}, ext = {}, ctx = wealthCtx(true);
   let savNet = 0, tilNet = 0;
   const addX = (a, b, v) => { const k = a + '\u0000' + b; xfer[k] = (xfer[k] || 0) + v; };
   const addC = (a, c, v) => { const m = cat[a] || (cat[a] = {}); m[c] = (m[c] || 0) + v; };
@@ -5281,13 +5293,13 @@ Views.geldfluss = () => {
       <div class="kpi"><div class="label">Einnahmen</div><div class="value num">${money(inc)}</div></div>
       <div class="kpi"><div class="label">Ausgaben</div><div class="value num">${money(out)}</div></div>
       <div class="kpi"><div class="label">Gespart</div><div class="value num ${moneyCls(fd.savNet)}">${money(fd.savNet)}</div><div class="sub muted">Entnahmen abgezogen</div></div>
-      ${fd.tilNet ? `<div class="kpi"><div class="label">Getilgt</div><div class="value num ${moneyCls(fd.tilNet)}">${money(fd.tilNet)}</div><div class="sub muted">ohne Zinsen</div></div>` : ''}
+      ${fd.tilNet ? `<div class="kpi"><div class="label">Getilgt</div><div class="value num ${moneyCls(fd.tilNet)}">${money(fd.tilNet)}</div><div class="sub muted">ohne ${(DB.loans || []).some(l => bankInterest(l)) ? 'geschätzte ' : ''}Zinsen</div></div>` : ''}
       <div class="kpi"><div class="label">Zwischen Girokonten umgebucht</div><div class="value num">${money(xf)}</div></div>
     </div>
     <div class="panel"><div class="row spread"><h2>Von den Einnahmen über die Konten zu den Ausgaben</h2>
       <div class="legend"><span><i class="k-in"></i>Einnahmen</span><span><i class="k-x"></i>Umbuchungen</span><span><i class="k-out"></i>Ausgaben</span><span><i class="k-save"></i>Sparen</span>${sum('tilg') ? '<span><i class="k-tilg"></i>Tilgung</span>' : ''}<span><i class="k-keep"></i>Geblieben</span>${sum('res') ? '<span><i class="k-res"></i>Aus dem Bestand</span>' : ''}</div></div>
       ${fd.links.length ? `<div class="table-wrap">${sankeySVG(fd)}</div>` : '<p class="muted">Keine Buchungen in diesem Zeitraum.</p>'}
-      <p class="muted">Die Breite jedes Bandes entspricht dem Betrag. Umbuchungen zählen netto: Geht Geld zwischen zwei Konten hin und her, zeigt das Band nur den Überschuss. Geld auf Spar-, Depot- und Rentenkonten zählt als Sparen, Kreditraten als Tilgung; die Zinsen darin stehen bei den Ausgaben unter „Kreditzinsen“. Die ${FLOW_TOP_IN} größten Einnahme- und ${FLOW_TOP_OUT} größten Ausgabenkategorien stehen einzeln. Fahre über ein Band, um den Betrag zu sehen.</p>
+      <p class="muted">Die Breite jedes Bandes entspricht dem Betrag. Umbuchungen zählen netto: Geht Geld zwischen zwei Konten hin und her, zeigt das Band nur den Überschuss. Geld auf Spar-, Depot- und Rentenkonten zählt als Sparen, Kreditraten als Tilgung; die Zinsen darin stehen bei den Ausgaben unter „Kreditzinsen“.${(DB.loans || []).some(l => bankInterest(l)) ? ' Sie sind hier immer geschätzt, weil Buchungen im Kreditkonto im Geldfluss nicht vorkommen; die Übersicht rechnet mit den gebuchten Zinsen.' : ''} Die ${FLOW_TOP_IN} größten Einnahme- und ${FLOW_TOP_OUT} größten Ausgabenkategorien stehen einzeln. Fahre über ein Band, um den Betrag zu sehen.</p>
       ${rows ? `<details class="sub-panel"><summary>Als Tabelle</summary><div class="table-wrap"><table><thead><tr><th>Von</th><th>Nach</th><th>Art</th><th class="r">Betrag</th></tr></thead><tbody>${rows}</tbody></table></div></details>` : ''}
     </div>`;
 };
