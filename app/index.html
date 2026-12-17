@@ -3192,14 +3192,21 @@ function dateOrder(values, zone) {
 }
 /* Welche Zeilen (key, date, amount) gibt es in diesem Konto schon? Erst zählen die schon importierten Zeilen (gleicher
    Schlüssel): ihre Buchung ist vergeben und macht keine weitere Zeile zum Duplikat. Danach bekommt jede übrige Buchung
-   höchstens eine Zeile mit gleichem Betrag, die zeitlich nächste zuerst, höchstens 3 Tage auseinander. */
+   höchstens eine Zeile mit gleichem Betrag, die zeitlich nächste zuerst, höchstens 3 Tage auseinander.
+   Ausnahme: Eine Buchung aus derselben Quelle (CSV oder FinTS), deren Datum vor oder nach allen Zeilen liegt, gehört zu einem
+   anderen Auszug. Sie ist keine der neuen Zeilen, auch wenn der Betrag gleich ist (Fahrkarte am 31. und am 2.). Online-Abrufe
+   überlappen sich: Stimmt dort auch die Referenz (ohne eigene Referenz der Text), hat die Bank nur das Datum derselben Buchung geändert. */
 function matchExisting(acct, rows) {
   const keys = new Set(DB.tx.map(t => t.key)), known = new Set(rows.map(r => r.key).filter(k => keys.has(k)));
   const free = new Map(), similar = new Map();
+  const source = k => String(k || '').split('|')[0], src = rows.length ? source(rows[0].key) : '', days = rows.map(r => r.date).sort();
+  const tail = k => String(k).replace(/^fints\|.*?\|\d{4}-\d\d-\d\d\|-?\d+\|/, '').replace(/#\d+$/, ''), shared = r => /^(NONREF|NOTPROVIDED)$/i.test(r.ref || '');
+  const moved = (t, r) => src === 'fints' && tail(t.key) === tail(r.key) && (!shared(r) || ((t.memo || '') === (r.memo || '') && (t.payeeOrig || t.payee || '') === (r.payee || '')));
+  const elsewhere = new Set(DB.tx.filter(t => t.acct === acct && source(t.key) === src && (t.date < days[0] || t.date > days[days.length - 1])));
   for (const t of DB.tx) if (t.acct === acct && !known.has(t.key)) { if (!free.has(t.amount)) free.set(t.amount, []); free.get(t.amount).push(t); }
   for (let d = 0; d <= 3; d++) for (const r of rows) {
     if (known.has(r.key) || similar.has(r)) continue;
-    const pool = free.get(r.amount) || [], i = pool.findIndex(t => Math.abs(daysBetween(t.date, r.date)) === d);
+    const pool = free.get(r.amount) || [], i = pool.findIndex(t => Math.abs(daysBetween(t.date, r.date)) === d && (!elsewhere.has(t) || moved(t, r)));
     if (i >= 0) similar.set(r, pool.splice(i, 1)[0]);
   }
   return { known, similar };
@@ -3243,12 +3250,14 @@ function csvTx(st) {
   }
   const { known, similar } = st.replace ? { known: new Set(), similar: new Map() } : matchExisting(st.acct, sorted);
   for (const t of sorted) {
-    if (known.has(t.key)) { t.dup = 'schon importiert'; continue; }
+    if (known.has(t.key)) { t.dup = 'schon importiert'; t.known = true; continue; }
     const hit = similar.get(t);
     if (hit) { t.dupId = hit.id; t.dup = hit.gen ? `Gegenbuchung vom ${dDE(hit.date)} wird durch diese Buchung ersetzt` : `ähnlich ${dDE(hit.date)} ${displayPayee(hit).slice(0, 30)}`; }
   }
   return { head, tx: out, errors, summary };
 }
+/* Welche Zeilen kommen neu dazu? Schon importierte nie, ähnliche nur ohne den Haken „überspringen“ */
+const csvFresh = (st, r) => r.tx.filter(t => !t.known && !(t.dup && st.skipDup));
 /* Kontodaten aus dem Vorspann der CSV (z. B. Postbank: „Konto;Filial-/Kontonummer;IBAN“ und darunter die Werte) */
 function csvMeta(rows, headerIdx) {
   const pre = rows.slice(0, headerIdx), meta = { name: '', iban: '', number: '', bank: '' };
@@ -3348,7 +3357,7 @@ function csvPanel() {
   const isNew = st.acct === '__new';
   const view = Object.assign({}, st, { acct: csvTarget(st), replace: isNew ? false : st.replace });
   const r = csvTx(view);
-  const fresh = r.tx.filter(t => !(t.dup && st.skipDup)), dups = r.tx.filter(t => t.dup);
+  const fresh = csvFresh(st, r), dups = r.tx.filter(t => t.dup), known = r.tx.filter(t => t.known).length, similar = dups.length - known;
   const dates = r.tx.map(t => t.date).sort();
   const sum = fresh.reduce((s, t) => s + t.amount, 0);
   const closing = (r.summary || []).find(x => !x.start && x.date);
@@ -3427,10 +3436,11 @@ function csvPanel() {
         const hint = !st.replace && dups.length < r.tx.length / 2 ? ' <b>Empfohlen</b>, weil die meisten Zeilen nicht zu den vorhandenen Buchungen passen (z. B. Kreditkonto: Bank bucht Rate und Zinsen getrennt).' : '';
         return `<label class="row"><input type="checkbox" id="csv-replace" ${st.replace ? 'checked' : ''}> <span>Kontoauszug ist maßgeblich: die ${inRange.length} vorhandenen Buchungen vom ${dDE(dates[0])} bis ${dDE(dates[dates.length - 1])} durch die Datei ersetzen. Umbuchungen aus anderen Konten werden neu zugeordnet.${hint}</span></label>`;
       })()}
-      ${dups.length ? `<label class="row"><input type="checkbox" id="csv-skipdup" ${st.skipDup ? 'checked' : ''}> <span>${dups.length} mögliche Duplikate überspringen (gleicher Betrag, Datum ±3 Tage, z. B. schon aus Quicken)</span></label>` : ''}
+      ${known ? `<p class="muted">${known} ${known === 1 ? 'Buchung ist' : 'Buchungen sind'} schon importiert und ${known === 1 ? 'wird' : 'werden'} übersprungen.</p>` : ''}
+      ${similar ? `<label class="row"><input type="checkbox" id="csv-skipdup" ${st.skipDup ? 'checked' : ''}> <span>${similar === 1 ? '1 mögliches Duplikat' : similar + ' mögliche Duplikate'} überspringen (gleicher Betrag, Datum ±3 Tage, z. B. schon aus Quicken)</span></label>` : ''}
       ${balInfo}
       <div class="table-wrap"><table><thead><tr><th>Datum</th><th>Empfänger</th><th>Verwendungszweck</th><th class="r">Betrag</th><th>Status</th></tr></thead><tbody>
-        ${r.tx.slice(0, 10).map(t => `<tr class="${t.dup && st.skipDup ? 'inactive' : ''}"><td class="num">${dDE(t.date)}</td><td>${esc(t.payee)}</td><td><span class="sub clip" title="${esc(t.memo)}">${esc(t.memo)}</span></td><td class="r num ${moneyCls(t.amount)}">${money(t.amount)}</td><td>${t.dup ? `<span class="chip warn" title="${esc(t.dup)}">doppelt?</span>` : '<span class="chip ok">neu</span>'}</td></tr>`).join('')}
+        ${r.tx.slice(0, 10).map(t => `<tr class="${t.known || (t.dup && st.skipDup) ? 'inactive' : ''}"><td class="num">${dDE(t.date)}</td><td>${esc(t.payee)}</td><td><span class="sub clip" title="${esc(t.memo)}">${esc(t.memo)}</span></td><td class="r num ${moneyCls(t.amount)}">${money(t.amount)}</td><td>${t.known ? '<span class="chip">schon da</span>' : t.dup ? `<span class="chip warn" title="${esc(t.dup)}">doppelt?</span>` : '<span class="chip ok">neu</span>'}</td></tr>`).join('')}
       </tbody></table></div>
       ${r.tx.length > 10 ? `<p class="muted">… und ${r.tx.length - 10} weitere.</p>` : ''}
       <label class="row"><input type="checkbox" id="csv-archive" ${st.archive !== false ? 'checked' : ''}> <span>Datei unter dem Konto bei den Kontoauszügen ablegen</span></label>`}
@@ -3635,7 +3645,7 @@ async function commitCSV(stArg, opts = {}) {
   } else if (st.meta.iban && st.saveIban !== false && (DB.accounts[st.acct].iban || '').replace(/\s/g, '') !== st.meta.iban) {
     DB.accounts[st.acct].iban = st.meta.iban;
   }
-  const r = csvTx(st), fresh = r.tx.filter(t => !(t.dup && st.skipDup)), impId = newImpId(), added = [];
+  const r = csvTx(st), fresh = csvFresh(st, r), impId = newImpId(), added = [];
   // Ersetzen-Modus: vorhandene Buchungen im Zeitraum entfernen; Quellen von Umbuchungen merken
   const sources = []; let removedN = 0;
   if (st.replace && r.tx.length) {
@@ -3649,6 +3659,7 @@ async function commitCSV(stArg, opts = {}) {
     DB.tx = DB.tx.filter(t => !goneIds.has(t.id)); removedN = gone.length;
   }
   let upgraded = 0;
+  const skipped = r.tx.filter(t => t.dup && !t.known && !fresh.includes(t) && !DB.tx.some(x => x.id === t.dupId && x.gen)).length;
   for (const t of fresh) {
     const nt = { id: ++DB.seq, imp: impId, key: t.key, acct: st.acct, date: t.date, amount: t.amount, payee: t.payee, memo: t.memo, number: '', cleared: '', category: '', cls: '', transfer: null, splits: [], tags: [] };
     DB.tx.push(nt); added.push(nt);
@@ -3681,7 +3692,7 @@ async function commitCSV(stArg, opts = {}) {
   save();   // erst speichern, dann hochladen: hängt das Hochladen, ist der Import trotzdem gesichert
   await archiveImported(st, st.acct);
   const acct = st.acct; if (UI.csv === st) UI.csv = null; save();
-  const msg = `${added.length} Buchungen in „${acct}“ importiert${removedN ? `, ${removedN} alte ersetzt` : ''}${relinked ? `, ${relinked} Umbuchungen zugeordnet` : ''}${upgraded + merged ? `, ${upgraded + merged} Umbuchungen mit vorhandenen Gegenbuchungen abgeglichen` : ''}${ruled ? `, ${ruled} per Regel zugeordnet` : ''}${ppLinked ? `, ${ppLinked} PayPal-Zahlungen verknüpft` : ''}.`;
+  const msg = `${added.length} Buchungen in „${acct}“ importiert${removedN ? `, ${removedN} alte ersetzt` : ''}${relinked ? `, ${relinked} Umbuchungen zugeordnet` : ''}${upgraded + merged ? `, ${upgraded + merged} Umbuchungen mit vorhandenen Gegenbuchungen abgeglichen` : ''}${ruled ? `, ${ruled} per Regel zugeordnet` : ''}${ppLinked ? `, ${ppLinked} PayPal-Zahlungen verknüpft` : ''}.${skipped ? ` ${skipped === 1 ? '1 mögliches Duplikat' : skipped + ' mögliche Duplikate'} übersprungen (gleicher Betrag, höchstens 3 Tage Abstand).` : ''}`;
   if (opts.auto) return msg;
   if (nextCsv()) { toast(msg + ' Weiter mit der nächsten Datei.', null, 9000); return; }
   UI.f = Object.assign(NOFILTER(), { acct }); location.hash = 'buchungen'; render();
