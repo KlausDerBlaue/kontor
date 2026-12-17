@@ -1066,15 +1066,19 @@ function ensureModel(d) {
   }
   d.tags.sort((a, b) => a.localeCompare(b, 'de'));
   linkTransfers(d);
-  if (!d.copyOfV1) {
-    // Bis hier galt jede verknüpfte, von Hand angelegte Buchung als Kopie ihrer Gegenseite. Für vorhandene Paare bleibt das so,
-    // weil sich nicht mehr erkennen lässt, ob sie im Dialog mit angelegt oder eigenständig erfasst wurden.
-    const byId = new Map(d.tx.map(t => [t.id, t]));
+  if (!d.copyOfV2) {
+    // Bis 0.15.2 galt jede verknüpfte, von Hand angelegte Buchung als Kopie ihrer Gegenseite und ging beim Lösen oder Löschen mit.
+    // Kopien hat Kontor immer nach der Gegenseite angelegt, mit deren Datum und Text. Weicht etwas davon ab, ist die Buchung älter als
+    // ihre importierte Gegenseite oder hat eine Regel sie umbenannt (Regeln lassen Umbuchungen aus), gilt sie als eigenständig erfasst und
+    // bleibt. Sonst lässt sich beides nicht unterscheiden, dann bleibt es wie bisher. 0.15.3 (copyOfV1) hat noch alle als Kopie markiert.
+    const byId = new Map(d.tx.map(t => [t.id, t])), eq = (a, b) => String(a || '').trim() === String(b || '').trim();
     for (const o of d.tx) {
       const t = o.link && byId.get(o.link);
-      if (t && !o.imp && !o.gen && o.copyOf == null && t.gen !== o.id && String(o.key || '').startsWith('m')) o.copyOf = t.id;
+      if (!t || o.imp || o.gen || t.gen === o.id || !String(o.key || '').startsWith('m')) continue;
+      const same = o.date === t.date && eq(o.memo, t.memo) && (eq(o.payee, t.payee) || (t.payeeOrig != null && eq(o.payee, t.payeeOrig))) && o.payeeOrig == null && !(t.imp && o.id < t.id);
+      if (!same) { if (o.copyOf === t.id) delete o.copyOf; } else if (!d.copyOfV1 && o.copyOf == null) o.copyOf = t.id;
     }
-    d.copyOfV1 = true;
+    d.copyOfV1 = d.copyOfV2 = true;
   }
   if (!d.counterpartsV1 && d.tx.length) {
     // Einmalige Nachbesserung für Daten, die vor dieser Version importiert wurden
