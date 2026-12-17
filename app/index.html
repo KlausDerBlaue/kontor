@@ -1263,8 +1263,30 @@ function unlinkCounterpart(t) {
   delete o.copyOf; delete t.copyOf;   // beide stehen jetzt für sich, auch bei späterem Neuverknüpfen
   o.transfer = null; o.category = ''; return o;
 }
-/* Buchung zur Umbuchung machen: vorhandenes Gegenstück verknüpfen oder Gegenbuchung anlegen.
-   Liefert, was rückgängig zu machen wäre: { linked, prevO } oder { created }. */
+/* Aufgeteilte Buchung im Gegenkonto, zu deren Teil die Umbuchung t gehört. Solche Paare sind nicht über link verknüpft, weil die
+   aufgeteilte Buchung mehrere Gegenbuchungen haben kann. Entweder ist die Zugehörigkeit bekannt (gen: von Kontor erzeugt,
+   splitOf: früher erkannt), oder Konto, Betrag und Datum (±5 Tage) passen zu einem Teil, den noch keine andere Umbuchung belegt: eine mit
+   bekannter Zugehörigkeit oder eine, die zeitlich näher liegt. */
+function splitSource(t) {
+  if (!t.transfer || t.link || (t.splits || []).length) return null;
+  const parts = x => x.acct === t.transfer ? (x.splits || []).filter(p => p.transfer === t.acct) : [];
+  const others = DB.tx.filter(y => y !== t && y.acct === t.acct && y.transfer === t.transfer && !y.link && !(y.splits || []).length), known = (y, x) => y.gen === x.id || y.splitOf === x.id;
+  for (const id of [t.gen, t.splitOf]) { const q = id && DB.tx.find(x => x.id === id); if (q && parts(q).length > others.filter(y => known(y, q)).length) return q; }
+  const nearer = (y, x) => { const a = dayDist(x.date, y.date), b = dayDist(x.date, t.date); return a < b || (a === b && y.id < t.id); };
+  // Bekannte Gegenseiten mit inzwischen geändertem Betrag belegen ihren Teil weiter, außer sie passen zu einem anderen Teil
+  const taken = x => others.filter(y => known(y, x) ? y.amount === t.amount || !parts(x).some(p => p.amount === -y.amount) : y.amount === t.amount && !y.gen && !y.splitOf && nearer(y, x)).length;
+  const q = DB.tx.find(x => x.acct === t.transfer && dayDist(x.date, t.date) <= 5 && parts(x).filter(p => p.amount === -t.amount).length > taken(x));
+  if (q) t.splitOf = q.id;   // gilt auch noch, wenn Betrag oder Datum später geändert werden
+  return q || null;
+}
+/* Hinweis, wenn der Betrag von t zu keinem Teil der aufgeteilten Buchung q passt */
+function splitNote(t, q) {
+  const there = q.splits.filter(p => p.transfer === t.acct).map(p => -p.amount).sort((a, b) => Math.abs(a - t.amount) - Math.abs(b - t.amount));
+  return there.includes(t.amount) ? '' : ` Achtung: In der aufgeteilten Buchung vom ${dDE(q.date)} in „${q.acct}“ steht dafür ${money(there[0])}. Passe den Teil dort an.`;
+}
+/* Buchung zur Umbuchung machen: vorhandenes Gegenstück verknüpfen oder Gegenbuchung anlegen. Steht die Gegenseite schon als Teil
+   in einer aufgeteilten Buchung, bleibt es dabei.
+   Liefert, was rückgängig zu machen wäre: { linked, prevO }, { created } oder { split }. */
 function linkTransfer(t, to) {
   t.transfer = to; t.category = ''; delete t.byRule;
   const o = findCounterpart(t, to);
@@ -1273,6 +1295,7 @@ function linkTransfer(t, to) {
     o.transfer = t.acct; o.category = ''; delete o.byRule; o.link = t.id; t.link = o.id;
     return { linked: o.id, prevO, date: o.date };
   }
+  const q = splitSource(t); if (q) return { split: q.id, date: q.date, note: splitNote(t, q) };
   const c = { id: ++DB.seq, imp: null, key: 'gen|' + t.key + '|' + to + '|' + t.amount, acct: to, date: t.date, amount: -t.amount,
     payee: t.payee, memo: t.memo, number: '', cleared: '', category: '', cls: '', transfer: t.acct, splits: [], tags: (t.tags || []).slice(), gen: t.id, link: t.id };
   t.link = c.id; DB.tx.push(c);
@@ -1289,7 +1312,7 @@ function setTransfer(id, to) {
   if (!to) { t.transfer = null; msg = 'Keine Umbuchung mehr. Wähle jetzt eine Kategorie.'; }
   else {
     const r = linkTransfer(t, to);
-    msg = r.linked ? `Umbuchung ${arrow} „${to}“: mit der Buchung vom ${dDE(r.date)} dort verknüpft.` : `Umbuchung ${arrow} „${to}“: dort gab es kein Gegenstück, die Gegenbuchung wurde angelegt.`;
+    msg = r.linked ? `Umbuchung ${arrow} „${to}“: mit der Buchung vom ${dDE(r.date)} dort verknüpft.` : r.split ? `Umbuchung ${arrow} „${to}“: gehört zur aufgeteilten Buchung vom ${dDE(r.date)} dort.${r.note}` : `Umbuchung ${arrow} „${to}“: dort gab es kein Gegenstück, die Gegenbuchung wurde angelegt.`;
   }
   if (freed && freed !== 'deleted') msg += ` Die bisherige Gegenbuchung in „${freed.acct}“ steht jetzt ohne Kategorie da.`;
   save(); render();
@@ -1831,7 +1854,8 @@ function saveTx() {
     return toast(t.gen === old.id || t.copyOf === old.id ? `Diese Buchung ist eine Kopie der Buchung in „${old.acct}“ über ${money(old.amount)}. Ändere den Betrag dort.`
       : `Die Gegenbuchung in „${old.acct}“ ${old.imp ? 'stammt aus einem Import' : 'ist eigenständig erfasst'} und lautet auf ${money(old.amount)}. Der Betrag lässt sich nur ändern, wenn du auch die Art oder das Gegenkonto änderst.`);
   if (!t) { t = { id: ++DB.seq, imp: null, number: '', cleared: '' }; t.key = 'm' + t.id; DB.tx.push(t); }
-  const prevCat = t.category, prevTags = t.tags || [];
+  const prevCat = t.category, prevTags = t.tags || [], prevAmount = t.amount;
+  const ofSplit = e.id && tr && e.other === t.transfer && e.acct === t.acct ? splitSource(t) : null;   // Konten unverändert: Teil einer Aufteilung
   Object.assign(t, {
     acct: e.acct, date: e.date, amount, memo: e.memo, tags: e.tags,
     payee: tr ? (t.payee || '') : e.payee,
@@ -1843,7 +1867,10 @@ function saveTx() {
     }) : []
   });
   let note = '';
-  if (oldReal && stays) {
+  if (ofSplit) {
+    // Die Gegenseite steht schon als Teil in der aufgeteilten Buchung, eine eigene Gegenbuchung würde den Betrag doppelt buchen
+    if (amount !== prevAmount) note = splitNote(t, ofSplit);
+  } else if (oldReal && stays) {
     // Echte Gegenbuchung: Datum, Text und Betrag bleiben, nur die Zuordnung und geänderte Tags ziehen mit
     old.transfer = e.acct;
     old.tags = [...new Set((old.tags || []).filter(g => !prevTags.includes(g) || t.tags.includes(g)).concat(t.tags.filter(g => !prevTags.includes(g))))];
@@ -1855,7 +1882,7 @@ function saveTx() {
     if (tr && e.other !== e.acct) {
       if (e.id && !t.link) {
         const r = linkTransfer(t, e.other);
-        note += r.linked ? ` Mit der Buchung vom ${dDE(r.date)} in „${e.other}“ verknüpft.` : ` Die Gegenbuchung in „${e.other}“ wurde angelegt.`;
+        note += r.linked ? ` Mit der Buchung vom ${dDE(r.date)} in „${e.other}“ verknüpft.` : r.split ? ` Sie gehört zur aufgeteilten Buchung vom ${dDE(r.date)} in „${e.other}“.${r.note}` : ` Die Gegenbuchung in „${e.other}“ wurde angelegt.`;
       } else {
         const o = old || (() => { const n = { id: ++DB.seq, imp: null, number: '', cleared: '' }; n.key = 'm' + n.id; DB.tx.push(n); return n; })();
         Object.assign(o, { acct: e.other, date: e.date, amount: -amount, payee: t.payee, memo: t.memo, category: '', transfer: e.acct, splits: [], tags: e.tags.slice(), link: t.id });
