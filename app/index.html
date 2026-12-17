@@ -703,6 +703,13 @@ async function savePassword() {
     setTimeout(() => location.reload(), 2500);
   } catch (e) { toast('Server nicht erreichbar: ' + e.message); }
 }
+/* Server da, Daten nicht: Das muss stehen bleiben, solange es gilt. Die Kopie hier kann neuer sein als die letzte Sicherung. */
+function downBanner() {
+  if (!Server.down || $('#down-banner')) return;
+  $('#main').insertAdjacentHTML('afterbegin', `<div class="access-banner" id="down-banner" role="alert"><p><b>${esc(Server.down)}</b></p>
+    <p>${DB.tx.length ? 'Du siehst den letzten Stand aus diesem Browser.' : 'In diesem Browser liegt keine Kopie deiner Daten, deshalb ist Kontor hier leer.'}${Server.readOnly() ? '' : Store.full ? ' <b>Der Speicher dieses Browsers ist voll, neue Änderungen gehen beim Schließen verloren.</b> Sichere den Stand jetzt als Datei.' : ' Änderungen bleiben vorerst nur hier. Sobald der Server die Daten wieder liefert, übernimmt Kontor sie oder fragt, welcher Stand gelten soll.'}</p>
+    <div class="row"><button type="button" id="down-retry">Erneut versuchen</button>${DB.tx.length ? '<button type="button" id="down-save">Stand dieses Browsers als Datei sichern</button>' : ''}</div></div>`);
+}
 function accessBanner() {
   if (!Server.readOnly() || $('#access-banner')) return;
   $('#main').insertAdjacentHTML('afterbegin', '<div class="access-banner" id="access-banner" role="status">Zugriff von außerhalb des Heimnetzes: <b>nur lesen</b>. Änderungen werden nicht gespeichert, Bankabrufe sind gesperrt.</div>');
@@ -843,39 +850,50 @@ const Vault = {
 };
 
 const Server = {
-  ok: false, info: null, rev: null, pending: null, timer: null, busy: false, again: false, conflict: false, failed: false, other: null,
+  ok: false, loading: false, down: '', info: null, rev: null, saved: null, pending: null, timer: null, busy: false, again: false, conflict: false, failed: false, other: null,
   async boot() {
     if (!/^https?:$/.test(location.protocol)) return;
+    // Bis die Daten da sind, zeigt Kontor die Kopie aus diesem Browser. Was jemand darin schon ändert, wird vorgemerkt.
+    const start = known => { const b = Store.unsaved() || Store.base() || known; this.loading = !!b; if (b) { this.rev = b.rev; this.saved = b.saved; } };
+    start();
     try {
-      const h = await fetch('api/health', { cache: 'no-store' }); if (!h.ok) return;
-      const j = await h.json(); if (!j || !j.ok || !('fints' in j)) return; this.info = j;
+      const h = await fetch('api/health', { cache: 'no-store' }); if (!h.ok) throw new Error('HTTP ' + h.status);
+      const j = await h.json(); if (!j || !j.ok || !('fints' in j)) throw new Error('unerwartete Antwort'); this.info = j;
       if (j.version) $('#brand-ver').textContent = 'v' + j.version;
-    } catch (e) { return; }
+    } catch (e) { if (this.loading) this.offline('Der Server antwortet nicht (' + e.message + ').'); return; }   // nie mit einem Server verbunden: reiner Browser-Modus
     // Profil klären, bevor Daten geladen werden: der Zwischenspeicher im Browser gehört zum Profil
-    if (await Profile.load()) DB = ensureModel(Store.load());
+    start({ rev: -1, saved: null });   // -1: dieser Browser kennt keinen Stand des Servers
+    if (await Profile.load()) { DB = ensureModel(Store.load()); start({ rev: -1, saved: null }); }
     Profile.apply();
     let j;
     try { const r = await fetch('api/data', { cache: 'no-store' }); if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || 'HTTP ' + r.status); j = await r.json(); }
-    catch (e) { toast('Server erreicht, aber die Daten ließen sich nicht laden: ' + e.message, null, 30000); return; }
-    this.ok = true; this.rev = j.rev;
+    catch (e) { await this.loadAccess(); return this.offline('Der Server ist erreichbar, aber die Daten ließen sich nicht laden: ' + e.message); }
     await this.loadAccess();
+    this.ok = true; this.loading = false; this.rev = j.rev; this.saved = j.saved;   // ab hier ohne Pause bis zum geladenen Stand
     fetch('api/backups', { cache: 'no-store' }).then(r => r.ok ? r.json() : null).then(b => { this.backups = b; if (b && location.hash === '#konten') render(); }).catch(() => { });
     // Liegen im Browser noch Änderungen, die der Server nicht bekommen hat (Server weg, Tab zu früh geschlossen, neuerer Stand)?
-    let open = j.data ? Store.unsaved() : null;
+    // Oder ist die Kopie hier neuer als der Server, weil dort eine ältere Sicherung zurückgespielt wurde?
+    let open = j.data ? Store.unsaved() || Store.newer(j) : null;
     if (open && JSON.stringify(open.data) === JSON.stringify(j.data)) open = null;   // kam doch noch an, nur die Antwort fehlte
     if (open && this.readOnly()) {
-      DB = ensureModel(j.data);
+      this.saved = open.saved; Store.mark(open.rev, open.at); DB = ensureModel(j.data);
       toast('In diesem Browser liegen Änderungen, die noch nicht auf dem Server sind. Sie bleiben erhalten, bis du Kontor wieder mit Schreibrecht öffnest.', null, 9000);
-    } else if (open && open.rev === j.rev) {
-      DB = ensureModel(open.data); this.queue(DB);
+    } else if (open && open.rev === j.rev && (open.saved === undefined || open.saved === j.saved)) {   // gleiche Nummer, andere Zeit: zurückgespielte Sicherung
+      Store.mark(j.rev, open.at); DB = ensureModel(open.data); this.queue(DB);
       toast('Änderungen aus diesem Browser, die noch nicht auf dem Server waren, werden jetzt gespeichert.', null, 8000);
     } else if (open) {
       // Beide Seiten haben sich geändert: nichts überschreiben, sondern fragen
-      this.conflict = true; this.rev = open.rev; this.other = j; DB = ensureModel(open.data);
+      this.conflict = true; this.rev = open.rev; this.saved = open.saved; this.other = j; Store.mark(open.rev, open.at); DB = ensureModel(open.data);
       updateFoot(); render(); ED = { mode: 'conflict', at: open.at }; return showDialog();
-    } else if (j.data) { Store.mark(null); DB = ensureModel(j.data); Store.local(DB); }
-    else if (DB.tx.length || Object.keys(DB.accounts).length) { this.queue(DB); toast('Deine Daten aus diesem Browser werden jetzt auf dem Server gespeichert.', null, 8000); }
+    } else if (j.data) { Store.mark(null); DB = ensureModel(j.data); Store.local(DB, j); }
+    else if (DB.tx.length || Object.keys(DB.accounts).length) { Store.mark(j.rev); this.queue(DB); toast('Deine Daten aus diesem Browser werden jetzt auf dem Server gespeichert.', null, 8000); }
     this.ready();
+  },
+  /* Daten nicht ladbar: mit dem letzten Stand dieses Browsers weiterarbeiten. Änderungen werden wie bei einem Ausfall während der
+     Arbeit vorgemerkt; beim nächsten Laden kommen sie auf den Server, oder der Dialog fragt, welcher Stand gilt. */
+  offline(why) {
+    const b = Store.unsaved() || Store.base() || { rev: -1, saved: null };
+    this.loading = false; this.down = why; this.rev = b.rev; this.saved = b.saved; updateFoot(); render();
   },
   ready() {
     updateFoot(); render(); Drop.start();
@@ -885,8 +903,8 @@ const Server = {
   /* Auswahl im Dialog: Stand dieses Browsers behalten (true) oder den vom Server laden */
   resolve(keep) {
     const o = this.other; if (!o) return;
-    this.other = null; this.conflict = false; this.rev = o.rev;
-    if (keep) Store.save(DB); else { Store.mark(null); DB = ensureModel(o.data); Store.local(DB); }
+    this.other = null; this.conflict = false; this.rev = o.rev; this.saved = o.saved;
+    if (keep) Store.save(DB); else { Store.mark(null); DB = ensureModel(o.data); Store.local(DB, o); }
     UI.year = null; closeDialog(); this.ready();
     toast(keep ? 'Der Stand aus diesem Browser gilt und wird auf dem Server gespeichert.' : 'Stand vom Server geladen.');
   },
@@ -912,8 +930,9 @@ const Server = {
         return;
       }
       if (!r.ok) { const m = (await r.json().catch(() => ({}))).error, err = new Error(m || 'HTTP ' + r.status); err.server = !!m; throw err; }
-      this.rev = (await r.json()).rev;
-      Store.mark(this.pending && !Store.full ? this.rev : null);
+      ({ rev: this.rev, saved: this.saved } = await r.json());
+      // Merker und Stand gehören zur Kopie im Browser. Stammt die von einem anderen Tab, bleibt beides, wie es ist.
+      if (Store.mine()) { Store.mark(this.pending && !Store.full ? this.rev : null); Store.base(Store.full ? null : this); }
       if (this.failed) { this.failed = false; updateFoot(); toast('Server wieder erreichbar, alles gespeichert.'); }
     } catch (e) {
       if (!this.pending) this.pending = d;
@@ -933,7 +952,7 @@ function conflictForm() {
   const row = (name, at, d, k) => `<tr><td><b>${name}</b></td><td>${when(at)}</td><td class="r num">${d.tx.length}</td><td class="r"><button type="button" data-ed="${k}">Als Datei sichern</button></td></tr>`;
   return `<form id="ed-form" class="ed" novalidate>
     <div class="row spread"><h2>Welcher Stand soll gelten?</h2><button type="button" class="icon" data-ed="close" aria-label="Schließen">✕</button></div>
-    <p>In diesem Browser liegen Änderungen, die nicht auf dem Server angekommen sind. Dort wurde inzwischen etwas anderes gespeichert, vermutlich von einem anderen Gerät. Kontor kann beide Stände nicht zusammenführen. Der nicht gewählte Stand geht verloren, sichere ihn bei Bedarf vorher als Datei.</p>
+    <p>In diesem Browser liegt ein Stand, der so nicht auf dem Server ist. Dort liegt ein anderer, vermutlich von einem anderen Gerät oder aus einer zurückgespielten Sicherung. Kontor kann beide Stände nicht zusammenführen. Der nicht gewählte Stand geht verloren, sichere ihn bei Bedarf vorher als Datei.</p>
     <div class="table-wrap"><table><thead><tr><th>Stand</th><th>Zuletzt geändert</th><th class="r">Buchungen</th><th></th></tr></thead><tbody>
       ${row('Dieser Browser', ED.at, DB, 'cf-save-local')}${row('Server', o.saved, o.data, 'cf-save-server')}</tbody></table></div>
     <div class="row spread ed-foot"><button type="button" data-ed="cf-local">Stand dieses Browsers behalten</button><button type="button" data-ed="cf-server">Stand vom Server laden</button></div>
@@ -941,25 +960,52 @@ function conflictForm() {
 }
 function updateFoot() {
   const el = document.querySelector('.foot'); if (!el) return;
-  el.textContent = !Server.ok ? 'Prototyp. Daten bleiben in diesem Browser.'
+  el.textContent = Server.down ? 'Daten vom Server nicht geladen. Änderungen nur in diesem Browser.' : !Server.ok ? 'Prototyp. Daten bleiben in diesem Browser.'
     : Server.conflict ? 'Neuerer Stand auf dem Server. Bitte neu laden.'
     : Server.failed ? (Server.failed === 'net' ? 'Server nicht erreichbar.' : 'Server speichert nicht.') + ' Änderungen nur in diesem Browser.'
     : 'Daten liegen auf deinem Server.';
 }
-window.addEventListener('beforeunload', e => { if (Server.pending || Server.busy) { e.preventDefault(); e.returnValue = ''; } });
+/* Ausfall in mehreren Tabs: Ändert ein anderer etwas, hier übernehmen, sonst überschriebe der nächste Klick es. Ein normal geladener Tab
+   kennt die Änderungen von hier aber nicht: dann die eigene Kopie wieder ablegen. Er hat seine noch und schickt sie selbst an den Server. */
+window.addEventListener('storage', e => {
+  if (!Server.down || e.key !== Store.OPEN || !e.newValue || Store.mine()) return;
+  if (Store.own && !JSON.parse(e.newValue).down) {
+    if (localStorage.getItem(Store.KEY) !== JSON.stringify(DB)) return void Store.save(DB);
+    Store.own = false; return;   // genau die Kopie von hier: Der andere Tab hat sie beim Laden übernommen, ab jetzt ihm folgen
+  }
+  DB = ensureModel(Store.load()); if (ED) closeDialog(); Server.offline(Server.down); toast('Änderung aus einem anderen Tab übernommen.');
+});
+window.addEventListener('beforeunload', e => { if (Server.pending || Server.busy || (Store.full && (Server.down || Server.conflict))) { e.preventDefault(); e.returnValue = ''; } });
 const Store = {
   full: false,   // letzter Stand passte nicht in den Browser-Speicher
+  own: false,    // in diesem Tab geändert, ohne dass die Daten vom Server geladen waren
+  TAB: Math.random().toString(36).slice(2),   // von welchem Tab Kopie und Merker stammen: Alle Tabs teilen sich beides
   get KEY() { return 'finanzmanager-v1' + (Profile.id === 'main' ? '' : ':' + Profile.id); },
   /* Merker „im Browser liegt etwas, das der Server noch nicht hat“, mit dem Server-Stand, auf dem die Änderungen beruhen */
   get OPEN() { return 'kontor-offen:' + Profile.id; },
-  mark(rev) { try { if (rev == null) localStorage.removeItem(this.OPEN); else localStorage.setItem(this.OPEN, JSON.stringify({ rev, at: new Date().toISOString() })); } catch (e) { } },
+  mark(rev, at) { try { if (rev == null) localStorage.removeItem(this.OPEN); else localStorage.setItem(this.OPEN, JSON.stringify({ rev, saved: Server.saved, at: at || new Date().toISOString(), by: this.TAB, down: !!Server.down })); } catch (e) { } },
+  mine() { try { return JSON.parse(localStorage.getItem(this.OPEN)).by === this.TAB; } catch (e) { return false; } },
+  /* Kopie ohne offene Änderungen, die trotzdem neuer ist als der Server: höhere Nummer, oder gleiche Nummer aus einer anderen Zeit */
+  newer(j) {
+    const b = this.base(), d = b && this.load();
+    return b && d.tx.length && (b.rev > j.rev || (b.rev === j.rev && b.saved !== j.saved)) ? { rev: b.rev, saved: b.saved, at: b.saved, data: d } : null;
+  },
   unsaved() {
     try {
       const o = JSON.parse(localStorage.getItem(this.OPEN)), d = o && JSON.parse(localStorage.getItem(this.KEY));
-      return d && d.version === 1 && Array.isArray(d.tx) ? { rev: o.rev, at: o.at, data: d } : null;
+      return d && d.version === 1 && Array.isArray(d.tx) ? { rev: o.rev, saved: o.saved, at: o.at, data: d } : null;
     } catch (e) { return null; }
   },
-  local(d) { try { localStorage.setItem(this.KEY, JSON.stringify(d)); } catch (e) { } },
+  local(d, s) { try { localStorage.setItem(this.KEY, JSON.stringify(d)); this.base(s); } catch (e) { this.base(null); } },
+  /* Server-Stand, auf dem die Kopie in diesem Browser beruht: ohne Angabe lesen, mit null vergessen (die Kopie ist veraltet) */
+  base(s) {
+    const k = 'kontor-stand:' + Profile.id;
+    try {
+      if (s === undefined) return JSON.parse(localStorage.getItem(k));
+      if (s) localStorage.setItem(k, JSON.stringify({ rev: s.rev, saved: s.saved })); else localStorage.removeItem(k);
+    } catch (e) { }
+    return null;
+  },
   empty: () => ({ version: 1, seq: 0, accounts: {}, institutes: {}, categories: {}, classes: [], tx: [], imports: [] }),
   load() {
     try { const d = JSON.parse(localStorage.getItem(this.KEY)); if (d && d.version === 1) return d; } catch (e) { }
@@ -968,8 +1014,9 @@ const Store = {
   save(d) {
     Server.queue(d);
     const ro = Server.readOnly();
+    if (Server.down || Server.loading) this.own = true;
     if (ro && this.unsaved()) return true;   // Änderungen, die noch auf den Server müssen, nicht überschreiben
-    try { localStorage.setItem(this.KEY, JSON.stringify(d)); this.full = false; if (Server.ok && !ro) this.mark(Server.rev); return true; }
+    try { localStorage.setItem(this.KEY, JSON.stringify(d)); this.full = false; if (ro) this.base(null); else if (Server.ok || Server.down || Server.loading) this.mark(Server.rev); return true; }
     catch (e) { this.full = true; if (Server.ok) return true;
       const j = (d.imports || []).find(x => x.undo); if (j) { delete j.undo; return this.save(d); }   // lieber ohne vollständiges Rückgängig als ohne den Import
       toast('Speichern fehlgeschlagen: ' + e.message); return false; }
@@ -4531,6 +4578,7 @@ const RCPT_MAX = 50 * 1024 * 1024;
 const kbText = n => n > 1048576 ? (n / 1048576).toFixed(1).replace('.', ',') + ' MB' : Math.max(1, Math.round(n / 1024)) + ' KB';
 async function attachReceipt(txId, file) {
   const t = DB.tx.find(x => x.id === txId); if (!t) return null;
+  if (Server.down || Server.loading) { toast('Belege lassen sich erst wieder anhängen, wenn der Server die Daten liefert.'); return null; }
   if (file.size > RCPT_MAX) { toast(`${file.name} ist größer als 50 MB.`); return null; }
   const id = 'b' + Date.now() + Math.floor(Math.random() * 1e6);
   let srv = null;
@@ -4661,6 +4709,7 @@ function periodFromName(n) {
   return '';
 }
 async function addStatement(acct, file, source) {
+  if (Server.down || Server.loading) { toast(`„${file.name}“ wurde nicht abgelegt. Das geht erst wieder, wenn der Server die Daten liefert.`); return null; }
   const id = 's' + Date.now() + Math.floor(Math.random() * 1e6);
   let srv = null;
   try {
@@ -4677,7 +4726,7 @@ async function storeStatements(acct, files) {
   let n = 0;
   for (const f of files) { if (f.size > 50 * 1024 * 1024) { toast(`${f.name} ist größer als 50 MB.`); continue; } if (await addStatement(acct, f, /\.csv$/i.test(f.name) ? 'csv' : 'pdf')) n++; }
   UI.stmtFiles = null; UI.open['stmt-' + acct] = true; save(); render();
-  toast(`${n} ${n === 1 ? 'Datei' : 'Dateien'} unter „${acct}“ abgelegt.`);
+  if (n) toast(`${n} ${n === 1 ? 'Datei' : 'Dateien'} unter „${acct}“ abgelegt.`);
 }
 async function openStatement(id, download) {
   const s = DB.statements.find(x => x.id === id);
@@ -6253,7 +6302,7 @@ function render() {
   const n = contractAlerts().length, b = $('#co-badge');
   b.hidden = !n; b.textContent = n; b.title = n ? `${n} Kündigungsfristen bald fällig` : '';
   $('#cash-quick').hidden = !cashAccts().length;
-  accessBanner();
+  accessBanner(); downBanner();
 }
 
 /* ---------- Drucken ----------
@@ -6812,6 +6861,8 @@ document.addEventListener('click', e => {
     if (o) toast(`${o.removed} Buchungen entfernt${o.restored ? `, ${o.restored} wiederhergestellt` : ''}.${o.kept ? ` ${o.kept === 1 ? 'Ein älterer Eintrag behält, was du seither daran geändert hast.' : o.kept + ' ältere Einträge behalten, was du seither daran geändert hast.'}` : ''}`, null, o.kept ? 9000 : 5000);
   }
   else if (t.id === 'backup') downloadBackup();
+  else if (t.id === 'down-retry') location.reload();
+  else if (t.id === 'down-save') downloadBackup(DB, 'browser');
   else if (t.id === 'wipe') {
     $('#wipe-box').innerHTML = '<span>Wirklich alles löschen?</span><button class="danger" id="wipe-yes">Ja, endgültig löschen</button><button id="wipe-no">Abbrechen</button>';
   }

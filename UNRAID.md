@@ -183,5 +183,6 @@ Der Server sichert `kontor.json` selbst nach `appdata/kontor/backups` (weitere P
 - beim ersten Start einer neuen Version als `kontor-vor-<version>-<zeit>.json`, die letzten 10 bleiben.
 
 Wiederherstellen: Container stoppen, die gewünschte Sicherung als `kontor.json` nach `appdata/kontor` kopieren,
-Container starten. Oder die Datei in Kontor über **Backup wiederherstellen** laden.
+Container starten. Hat ein Browser noch einen neueren Stand, fragt Kontor dort beim Öffnen, welcher gelten soll:
+**Stand vom Server laden** nimmt die Sicherung. Oder die Datei in Kontor über **Backup wiederherstellen** laden.
 Den `appdata`-Ordner zusätzlich mit dem Unraid-Plugin „Appdata Backup“ sichern.
