@@ -2270,6 +2270,7 @@ function renameAccount(from, to) {
   for (const x of DB.rules || []) if (x.transfer === from) x.transfer = to;   // Umbuchungsregeln greifen sonst still nicht mehr
   for (const x of Object.values(DB.securities || {})) if (x.fix && from in x.fix) { x.fix[to] = x.fix[from]; delete x.fix[from]; }   // Stückzahl-Korrekturen je Depot
   for (const s of DB.statements || []) if (s.acct === from) s.acct = to;
+  for (const i of DB.imports || []) for (const q of (i.fetch && i.fetch.accts) || []) if (q.acct === from) q.acct = to;   // sonst holt der nächste Abruf nach „Rückgängig“ nichts nach
   for (const g of DB.groups || []) g.accts = g.accts.map(n => n === from ? to : n);
   if (UI.f.acct === from) UI.f.acct = to;
 }
@@ -3479,16 +3480,18 @@ function fieldRestore(o, d) {
 const noteHash = t => jsonHash(Object.fromEntries(Object.entries(t).filter(([k]) => k !== 'acct' && !LINK_FIELDS.includes(k))));
 /* Gehört die erzeugte Gegenbuchung t noch zu ihrer Quelle q? Bei Aufteilungen zeigt die Quelle nicht zurück */
 const genBelongs = (t, q) => !!q && ((!!t.link && q.link === t.id) || (q.splits || []).some(p => p.transfer === t.acct));
+/* Konto ohne den Merker für den nächsten Online-Abruf: Ein gescheiterter Abruf ist kein Import, der das Journal davor ablöst */
+const acctJson = a => JSON.stringify(Object.assign({}, a, { fetchGap: undefined, synced: undefined }));
 function journalStart() {
   return { n: DB.imports.length, tx: new Map(DB.tx.map(t => [t.id, JSON.stringify(t)])),
-    accts: new Map(Object.entries(DB.accounts).map(([k, a]) => [k, JSON.stringify(a)])), sec: JSON.stringify(DB.securities || {}) };
+    accts: new Map(Object.entries(DB.accounts).map(([k, a]) => [k, acctJson(a)])), sec: JSON.stringify(DB.securities || {}) };
 }
 function journalEnd(j) {
   const recs = DB.imports.slice(j.n); if (recs.length !== 1) return false;
   const now = new Map(DB.tx.map(t => [t.id, t])), u = { added: [], removed: [], changed: [], accounts: [], base: {} };
   for (const [id, b] of j.tx) { const t = now.get(id); if (!t) u.removed.push(JSON.parse(b)); else if (JSON.stringify(t) !== b) u.changed.push({ id, n: noteHash(t), d: fieldDiff(JSON.parse(b), JSON.parse(JSON.stringify(t))) }); }
   for (const t of DB.tx) if (!j.tx.has(t.id)) u.added.push([t.id, jsonHash(t)]);
-  for (const [k, a] of Object.entries(DB.accounts)) { const b = j.accts.get(k); if (!b) u.accounts.push({ name: k, h: jsonHash(a) }); else if (b !== JSON.stringify(a)) u.accounts.push({ name: k, d: fieldDiff(JSON.parse(b), JSON.parse(JSON.stringify(a))) }); }
+  for (const [k, a] of Object.entries(DB.accounts)) { const b = j.accts.get(k); if (!b) u.accounts.push({ name: k, h: jsonHash(JSON.parse(acctJson(a))) }); else if (b !== acctJson(a)) u.accounts.push({ name: k, d: fieldDiff(JSON.parse(b), JSON.parse(acctJson(a))) }); }
   // Erzeugte Gegenbuchungen, die schon vor dem Import nicht mehr zu ihrer Quelle gehörten: eigenständig, kommen immer zurück
   const pre = id => { const b = j.tx.get(id); return b && JSON.parse(b); };
   u.loose = [...u.removed, ...u.changed].map(x => pre(x.id)).filter(t => t.gen && !genBelongs(t, pre(t.gen))).map(t => t.id);
@@ -3590,7 +3593,7 @@ function undoImport(id) {
     for (const a of u.accounts) {
       const cur = DB.accounts[a.name]; if (!cur || back.has(a.name)) continue;
       if (a.d) { if (!fieldRestore(cur, a.d)) out.kept++; continue; }
-      if (jsonHash(cur) !== a.h || acctInUse(a.name, rec.file)) continue;   // neues Konto, seither bearbeitet oder benutzt
+      if (jsonHash(JSON.parse(acctJson(cur))) !== a.h || acctInUse(a.name, rec.file)) continue;   // neues Konto, seither bearbeitet oder benutzt
       // Den Kontoauszug, den dieser Import abgelegt hat, mit entfernen (die Datei bleibt im Archiv des Servers)
       DB.statements = (DB.statements || []).filter(x => x.acct !== a.name);
       delete DB.accounts[a.name]; if (UI.f.acct === a.name) UI.f.acct = '';
@@ -3617,6 +3620,11 @@ function undoImport(id) {
     }
   }
   DB.tx.sort((a, b) => a.date.localeCompare(b.date) || a.id - b.id);
+  // Online-Abruf zurückgenommen: Der nächste holt die Konten wieder ab demselben Tag
+  for (const q of (rec.fetch && rec.fetch.accts) || []) {
+    const a = Object.values(DB.accounts).find(x => q.iban && ibanKey(x.iban) === q.iban) || DB.accounts[q.acct];
+    if (a) setFetchGap(a, rec.fetch.inst, q.iban, q.number, q.since);
+  }
   DB.imports = DB.imports.filter(x => x.id !== id);
   return out;
 }
@@ -4264,7 +4272,8 @@ function fintsForm() {
     body = `<p class="muted">Anmeldung als <b>${esc(i.online.login)}</b> bei ${esc(i.online.url)}.</p>
       <div class="form">${saved ? `<div class="field"><span>PIN für das Online-Banking</span><p class="pin-saved">🔒 verschlüsselt gespeichert<br><button type="button" class="linkish" data-ed="typepin">Andere PIN eingeben</button> · <button type="button" class="linkish" data-ed="forgetpin">PIN löschen</button></p></div>`
         : `<label class="field"><span>PIN für das Online-Banking</span><input type="password" id="fi-pin" autocomplete="off" autofocus></label>`}
-      ${e.kind === 'fetch' ? `<label class="field"><span>Umsätze ab</span><input type="date" id="fi-since" value="${esc(i.online.lastFetch ? fintsSince(e.inst) : (i.online.since || fintsSince(e.inst)))}"></label>` : ''}</div>
+      ${e.kind === 'fetch' ? `<label class="field"><span>Umsätze ab</span><input type="date" id="fi-since" value="${esc(e.suggest = i.online.lastFetch ? fintsSince(e.inst) : (i.online.since || fintsSince(e.inst)))}"></label>` : ''}</div>
+      ${e.kind === 'fetch' ? fintsGaps(e.inst).map(a => [a, gapStart(a.fetchGap, e.suggest)]).filter(([, from]) => from !== e.suggest).map(([a, from]) => `<p class="muted">„${esc(a.name)}“ wird ab ${dDE(from)} abgerufen, weil dort Umsätze fehlen. Änderst du das Datum oben, gilt es für alle Konten.</p>`).join('') : ''}
       ${!saved && Vault.usable() ? `<label class="row"><input type="checkbox" id="fi-remember" ${e.remember ? 'checked' : ''}> <span>PIN verschlüsselt speichern, dann musst du sie nicht jedes Mal eingeben</span></label>` : ''}
       <p class="muted">${note}</p>`;
     foot = '<button type="submit" class="primary">Anmelden</button>';
@@ -4296,11 +4305,29 @@ function fintsForm() {
     <div class="row spread ed-foot"><span></span><div class="row"><button type="button" data-ed="close">${s && ['done', 'error'].includes(s.state) ? 'Schließen' : 'Abbrechen'}</button>${foot}</div></div>
   </form>`;
 }
-/* Vorschlag „Umsätze ab“: Tag nach der letzten Buchung der zugeordneten Konten minus 7 Tage, sonst 90 Tage zurück */
+/* Vorschlag „Umsätze ab“: letzte Buchung der zugeordneten Konten minus 7 Tage, sonst 90 Tage zurück. Nach dem ersten Abruf
+   zählen Handbuchungen nicht. Kam seit dem letzten Abruf eine neuere Buchung aus einer Datei dazu, beginnt er trotzdem 7 Tage
+   vor dem letzten Abruf: Sie heißt nicht, dass die Umsätze davor schon da sind. Dafür geht er aber höchstens 90 Tage zurück,
+   weil manche Banken Älteres ablehnen. */
 function fintsSince(instId) {
   const names = new Set(Object.values(DB.accounts).filter(a => a.institute === instId).map(a => a.name));
-  const last = DB.tx.filter(t => names.has(t.acct) && t.date <= TODAY && !t.gen).map(t => t.date).sort().pop();
-  return last ? addDays(last, -7) : addDays(TODAY, -90);
+  const online = (DB.institutes[instId] || {}).online || {}, fetched = (online.lastFetch || '').slice(0, 10);
+  const last = DB.tx.filter(t => names.has(t.acct) && t.date <= TODAY && !t.gen && (!fetched || t.imp)).map(t => t.date).sort().pop();
+  const far = addDays(TODAY, -90);
+  if (!last) return fetched && isDay(online.since) && online.since > far ? online.since : far;
+  if (!fetched || last <= fetched) return addDays(last, -7);
+  return [addDays(fetched, -7), [far, addDays(last, -7)].sort()[0]].sort()[1];
+}
+const isDay = s => /^\d{4}-\d{2}-\d{2}$/.test(s || '');
+/* Konten, denen Umsätze fehlen: Abruf gescheitert, Import rückgängig gemacht oder erst später zugeordnet. fetchGap merkt sich Bank,
+   Konto dort und Beginn der Lücke. Der nächste Abruf holt dieses eine Konto ab dort, auch wenn die anderen schon weiter sind.
+   Scheitert das bei mehr als 90 Tagen, versucht es der Server am Ende noch einmal ab 90 Tagen und meldet dieses Datum. */
+const fintsGaps = instId => Object.values(DB.accounts).filter(a => a.fetchGap && isDay(a.fetchGap.since) && (!instId || a.fetchGap.inst === instId));
+const gapStart = (g, since) => since && since < g.since ? since : g.since;
+const gapFor = (g, iban, number) => !!g && (g.iban ? g.iban === ibanKey(iban) : !!g.number && g.number === (number || ''));
+function setFetchGap(a, inst, iban, number, since) {
+  const o = gapFor(a.fetchGap, iban, number) ? a.fetchGap : null;
+  a.fetchGap = { inst, iban: ibanKey(iban), number: number || '', since: o && isDay(o.since) && o.since < since ? o.since : since };
 }
 async function fintsSubmit() {
   const e = ED, s = e.sess, i = DB.institutes[e.inst];
@@ -4309,9 +4336,13 @@ async function fintsSubmit() {
       const useSaved = Vault.has(i) && !e.typePin;
       const pin = useSaved ? '' : $('#fi-pin').value; if (!useSaved && !pin) return toast('Bitte die PIN eingeben.');
       const since = $('#fi-since') ? $('#fi-since').value : '';
+      e.since = /^\d{4}-\d{2}-\d{2}$/.test(since) ? since : addDays(TODAY, -90);   // wie der Server
+      // Lücken aller Banken: Dasselbe Konto kann über zwei Zugänge erreichbar sein. Ein von Hand geändertes Datum gilt für alle Konten
+      e.manual = since !== (e.suggest || fintsSince(e.inst));
+      const gaps = e.kind === 'fetch' && !e.manual ? fintsGaps().map(a => Object.assign({}, a.fetchGap, { since: gapStart(a.fetchGap, e.since) })).sort((a, b) => a.since.localeCompare(b.since)) : [];
       e.remember = !useSaved && !!($('#fi-remember') || {}).checked;
       e.sess = { state: 'running', message: 'Verbinde mit der Bank …' }; showDialog();
-      return Fints.update(await Fints.call('start', { mode: e.kind, blz: i.blz, url: i.online.url, login: i.online.login, customer: i.online.customer, mechanism: i.online.mechanism || '', since, pin, useSaved, remember: e.remember }));
+      return Fints.update(await Fints.call('start', { mode: e.kind, blz: i.blz, url: i.online.url, login: i.online.login, customer: i.online.customer, mechanism: i.online.mechanism || '', since, gaps, pin, useSaved, remember: e.remember }));
     }
     if (s.state === 'choose') { const v = (document.querySelector('input[name="fi-mech"]:checked') || {}).value; return Fints.update(await Fints.call(s.id + '/answer', { mechanism: v, q: s.ask.q })); }
     if (s.state === 'medium') { const v = (document.querySelector('input[name="fi-medium"]:checked') || {}).value; return Fints.update(await Fints.call(s.id + '/answer', { medium: +v, q: s.ask.q })); }
@@ -4328,11 +4359,16 @@ async function fintsSubmit() {
   }
 }
 function fintsImport() {
-  const e = ED, r = e.sess.result, i = DB.institutes[e.inst], impId = newImpId(), added = [], lines = [];
+  const e = ED, r = e.sess.result, i = DB.institutes[e.inst], impId = newImpId(), added = [], lines = [], asked = [];
   let upgraded = 0;
   for (const acc of r.accounts) {
     const target = e.map[acc.iban || acc.number]; if (!target || !DB.accounts[target]) continue;
     const a = DB.accounts[target]; let n = 0;
+    // Ab wann der Server dieses Konto wirklich abgerufen hat, und ob es vorher schon einmal dabei war
+    const start = isDay(acc.since) ? acc.since : e.since || addDays(TODAY, -90);
+    const mine = DB.tx.filter(t => t.acct === target && t.imp), known = a.synced || a.bank || mine.some(t => String(t.key).startsWith('fints|'));
+    const last = mine.map(t => t.date).sort().pop(), far = addDays(TODAY, -90), want = [far, last ? addDays(last, -7) : '', isDay(i.online.since) ? i.online.since : ''].sort()[2];
+    asked.push({ acct: target, iban: ibanKey(acc.iban), number: acc.number || '', since: start });
     for (const x of fetchedPlan(target, acc.tx)) {
       if (!x.dup) {
         const nt = { id: ++DB.seq, imp: impId, key: x.key, acct: target, date: x.date, amount: x.amount, payee: x.payee, memo: x.memo, number: '', cleared: '', category: '', cls: '', transfer: null, splits: [], tags: [] };
@@ -4344,15 +4380,36 @@ function fintsImport() {
     }
     if (acc.iban && !a.iban) a.iban = ibanKey(acc.iban);
     if (acc.balance && acc.balance.amount != null && !a.locked) a.bank = { amount: acc.balance.amount, date: acc.balance.date };
+    if (acc.error) {
+      // Umsätze fehlen: Beginn der Lücke merken, sonst holt sie der nächste Abruf nicht mehr
+      setFetchGap(a, i.id, acc.iban, acc.number, !known && !e.manual && want < start ? want : start);
+      lines.push(`${target}: Umsätze nicht abgerufen, der nächste Abruf holt sie ab ${dDE(a.fetchGap.since)} nach`);
+      continue;
+    }
+    a.synced = true;
+    let gapNote = '';
+    const cut = from => `, der Abruf ab ${dDE(from)} ist gescheitert, er beginnt erst am ${dDE(start)}. Fehlen Umsätze dazwischen, importiere sie bitte als Datei`;
+    if (start > e.since && (e.manual || !i.online.lastFetch || addDays(i.online.lastFetch.slice(0, 10), -7) < start)) gapNote = cut(e.since);
+    for (const b of fintsGaps()) {
+      const g = b.fetchGap; if (!gapFor(g, acc.iban, acc.number)) continue;
+      if (start > g.since && (e.manual || !acc.since)) { gapNote = `, Umsätze ab ${dDE(g.since)} fehlen noch, der nächste Abruf mit dem vorgeschlagenen Datum holt sie nach`; continue; }
+      if (start > addDays(g.since, 7)) gapNote = cut(g.since);
+      delete b.fetchGap;
+    }
+    // Zum ersten Mal dabei, aber der Beginn richtete sich nach den anderen Konten dieser Bank
+    if (!known && !e.manual && (i.online.lastFetch || !i.online.since) && want < start && !a.fetchGap) {
+      setFetchGap(a, i.id, acc.iban, acc.number, want);
+      gapNote = `, frühere Umsätze holt der nächste Abruf ab ${dDE(want)} nach`;
+    }
     const diff = acc.balance && acc.balance.amount != null ? acc.balance.amount - balance(target, acc.balance.date) : 0;
-    lines.push(`${target}: ${n} neu${diff ? `, Abweichung zum Bankstand ${money(diff)}` : acc.balance ? ', Saldo stimmt' : ''}`);
+    lines.push(`${target}: ${n} neu${diff ? `, Abweichung zum Bankstand ${money(diff)}` : acc.balance ? ', Saldo stimmt' : ''}${gapNote}`);
   }
   if (!lines.length) return toast('Bitte mindestens ein Konto zum Übernehmen wählen.');
   const merged = dedupeTransfers(DB);
   const ruled = applyRules(added.filter(n => !n.transfer)).length;
   const ppLinked = ppRelink();
   DB.tx.sort((a, b) => a.date.localeCompare(b.date) || a.id - b.id);
-  DB.imports.push({ id: impId, file: 'Online-Abruf ' + i.name, date: new Date().toISOString(), count: added.length });
+  DB.imports.push({ id: impId, file: 'Online-Abruf ' + i.name, date: new Date().toISOString(), count: added.length, fetch: { inst: i.id, accts: asked } });
   i.online.lastFetch = new Date().toISOString();
   save();
   e.imported = `Übernommen. ${lines.join('. ')}.${upgraded + merged ? ` ${upgraded + merged} Umbuchungen abgeglichen.` : ''}${ruled ? ` ${ruled} per Regel zugeordnet.` : ''}${ppLinked ? ` ${ppLinked} PayPal-Zahlungen verknüpft.` : ''}`;
