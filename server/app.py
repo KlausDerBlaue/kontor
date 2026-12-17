@@ -415,6 +415,7 @@ def password_ok(pw, h=None):
 ACCESS_MODES = {'full': 'voller Zugriff', 'read': 'nur lesen', 'off': 'gesperrt'}
 DEFAULT_NETS = ['192.168.0.0/16', '172.16.0.0/12']
 ACCESS = {'remote': 'full', 'nets': list(DEFAULT_NETS)}
+ACCESS_STATE = {'broken': False}   # access.json vorhanden, aber nicht lesbar: von außen gesperrt, bis die Regeln neu gespeichert sind
 
 
 def _net(n):
@@ -426,23 +427,37 @@ def _net(n):
 
 def load_access():
     try:
-        with open(ACCESS_FILE, encoding='utf-8') as f:
+        with open(ACCESS_FILE, encoding='utf-8-sig') as f:
             a = json.load(f)
-        if a.get('remote') in ACCESS_MODES:
-            ACCESS['remote'] = a['remote']
-        if isinstance(a.get('nets'), list) and any(_net(n) for n in a['nets']):
-            ACCESS['nets'] = [str(_net(n)) for n in a['nets'] if _net(n)]
+        # Ein fehlender Eintrag gilt als Vorgabe, ein ungültiger sperrt von außen: lieber sperren als raten.
+        # Die lesbaren Netze gelten auch dann: Die Vorgabe könnte ein größeres Heimnetz sein als das eingetragene.
+        mode, nets = a.get('remote', ACCESS['remote']), a.get('nets', ACCESS['nets'])
+        good = [str(_net(n)) for n in nets if _net(n)] if isinstance(nets, list) else []
+        if good:
+            ACCESS['nets'] = good
+        if not isinstance(mode, str) or mode not in ACCESS_MODES:
+            raise ValueError(f'unbekannte Einstellung {mode!r}')
+        if not good or len(good) < len(nets):
+            raise ValueError('ungültiges Heimnetz')
+        ACCESS['remote'] = mode
     except FileNotFoundError:
         pass
     except Exception as e:
-        log(f'access.json nicht lesbar ({e}), voller Zugriff')
+        ACCESS['remote'], ACCESS_STATE['broken'] = 'off', True
+        log(f'access.json nicht lesbar ({type(e).__name__}: {e}). Zugriff von außen gesperrt, Heimnetz {", ".join(ACCESS["nets"])}, '
+            'bis die Regeln in Kontor unter Einstellungen → Sicherheit neu gespeichert sind oder die Datei repariert ist. '
+            'Ohne die Datei gelten die Vorgaben: von außen voller Zugriff.')
 
 
-def save_access():
+def save_access(remote, nets):
     tmp = ACCESS_FILE + '.tmp'
     with open(tmp, 'w', encoding='utf-8') as f:
-        json.dump(ACCESS, f)
+        json.dump({'remote': remote, 'nets': nets}, f)
+        f.flush()
+        os.fsync(f.fileno())
     os.replace(tmp, ACCESS_FILE)
+    ACCESS['remote'], ACCESS['nets'] = remote, nets   # erst nach dem Schreiben: Sonst gälte die Änderung nur bis zum Neustart
+    ACCESS_STATE['broken'] = False
 
 
 def _addr(ip):
@@ -575,9 +590,15 @@ class Handler(BaseHTTPRequestHandler):
     def authorized(self):
         self.scope, self.pw = None, ''      # scope: Profil-ID bei Anmeldung mit Profilpasswort, sonst alle Profile
         if self.mode() == 'off':
-            return self.locked(403, 'Kontor ist aus dem Internet gesperrt, solange kein Passwort eingerichtet ist. Das geht im Heimnetz '
-                               'unter Einstellungen → Sicherheit.' if self.no_password() and not AUTH['broken'] else
-                               'Kontor ist von außerhalb des Heimnetzes gesperrt.')
+            why = 'Kontor ist von außerhalb des Heimnetzes gesperrt.'
+            if self.no_password() and not AUTH['broken']:
+                why = ('Kontor ist aus dem Internet gesperrt, solange kein Passwort eingerichtet ist. Das geht im Heimnetz '
+                       'unter Einstellungen → Sicherheit.')
+            elif ACCESS_STATE['broken'] and not is_public(self.client_address[0]):   # Einzelheiten nicht ins Internet
+                why = ('Kontor ist von außerhalb des Heimnetzes gesperrt, weil sich die Zugriffsregeln (access.json im Datenordner) nicht '
+                       'richtig lesen lassen. Im Heimnetz unter Einstellungen → Sicherheit neu speichern, oder die Datei reparieren '
+                       'und Kontor neu starten. Das Log nennt den Grund.')
+            return self.locked(403, why)
         if AUTH['broken']:
             return self.locked(503, 'Kontor ist gesperrt: Die Passwortdatei auth.json im Datenordner lässt sich nicht lesen. Entweder die '
                                'Datei reparieren oder sie löschen und APP_PASSWORD neu setzen, dann Kontor neu starten. Ohne APP_PASSWORD '
@@ -652,7 +673,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == '/api/access':
             return self.send_json(200, {'ip': self.client_address[0], 'home': self.home(), 'mode': self.mode(),
-                                        'remote': ACCESS['remote'], 'nets': ACCESS['nets'], 'auth': bool(AUTH['hash'])})
+                                        'remote': ACCESS['remote'], 'nets': ACCESS['nets'], 'auth': bool(AUTH['hash']),
+                                        'broken': ACCESS_STATE['broken']})
         if path == '/api/data':
             try:
                 with LOCK:
@@ -829,9 +851,13 @@ class Handler(BaseHTTPRequestHandler):
         ip = self.client_address[0]
         if not is_home(ip, new):
             return self.send_json(400, {'error': f'Deine Adresse {ip} läge danach außerhalb des Heimnetzes. Bitte das eigene Netz mit eintragen.'})
-        with LOCK:
-            ACCESS['remote'], ACCESS['nets'] = mode, new
-            save_access()
+        try:
+            with LOCK:
+                save_access(mode, new)
+        except OSError as e:
+            log(f'access.json nicht beschreibbar: {e}')
+            return self.send_json(500, {'error': 'Die Zugriffsregeln ließen sich nicht speichern, es bleibt beim bisherigen Stand. '
+                                                 'Ist der Datenordner voll oder schreibgeschützt, oder ist access.json ein Ordner?'})
         log(f'Zugriff von außen: {ACCESS_MODES[mode]}, Heimnetz {", ".join(new)}')
         return self.send_json(200, {'ok': True, 'remote': mode, 'nets': new})
 
