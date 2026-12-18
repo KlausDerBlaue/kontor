@@ -2541,7 +2541,20 @@ function contractPayments(c) {
   return DB.tx.filter(t => t.amount < 0 && !t.transfer && (!c.acct || t.acct === c.acct) &&
     ((t.payee || '') + ' ' + (t.payeeOrig || '') + ' ' + (t.memo || '')).toLowerCase().includes(m)).sort((a, b) => a.date.localeCompare(b.date));
 }
-function contractInfo(c) {
+const MAX_NOTICE = 999;
+const isoOk = s => !!s && parseDateDE(s) === s;   // gültiges Datum JJJJ-MM-TT, also kein „2026-04-31“ oder „01.2024“
+/* Angaben im Vertrag, die kein gültiges Datum sind: [Feld, Bezeichnung, Wert] */
+const contractBadDates = c => [['co-start', 'Vertragsbeginn', c.start], ['co-ended', 'Gekündigt zum', c.endedAt]].filter(x => x[2] && !isoOk(x[2]));
+/* Kündigungsdatum, das es nicht gibt (31.11.2026, 11.2026): Monatsende, damit der Vertrag gekündigt bleibt. Sonst leer. */
+function endGuess(s) {
+  const m = String(s || '').match(/^(?:\d{1,2}\.)?(\d{1,2})\.(\d{4})$/), x = String(s || '').match(/^(\d{4})-(\d{2})-\d{2}$/), y = m ? m[2] : x && x[1], mo = m ? +m[1] : x ? +x[2] : 0;
+  return y >= '1900' && y <= '2200' && mo >= 1 && mo <= 12 ? addDays(addMonths(`${y}-${String(mo).padStart(2, '0')}-01`, 1), -1) : '';
+}
+const endText = c => isoOk(c.endedAt) ? dDE(c.endedAt) : esc(c.endedAt);
+function contractInfo(src) {
+  // Mit einem ungültigen Datum (aus älteren Versionen oder beim Tippen) zu rechnen ließe jede Ansicht abstürzen: Ein solcher Beginn
+  // zählt wie keiner, ein solches Kündigungsdatum als Monatsende. Dasselbe gilt für eine Frist von Millionen Tagen.
+  const c = Object.assign({}, src, { start: isoOk(src.start) ? src.start : '', endedAt: isoOk(src.endedAt) ? src.endedAt : endGuess(src.endedAt), noticeValue: Math.min(src.noticeValue || 0, MAX_NOTICE) });
   const i = { perMonth: perMonth(c) };
   const pay = contractPayments(c), past = pay.filter(t => t.date <= TODAY);
   i.payments = pay; i.last = past[past.length - 1] || null;
@@ -2588,6 +2601,7 @@ function contractForm() {
       <label class="field"><span>Nur bei Konto</span><select id="co-acct"><option value="">Alle Konten</option>${Object.keys(DB.accounts).sort((a, b) => a.localeCompare(b, 'de')).map(a => `<option value="${esc(a)}" ${a === e.acct ? 'selected' : ''}>${esc(a)}</option>`).join('')}</select></label>
     </div>
     <h3 class="step">Laufzeit und Kündigung</h3>
+    ${e.isNew ? '' : contractBadDates(DB.contracts.find(x => x.id === e.id) || {}).map(([, l, v]) => `<p class="neg">${l}: Gespeichert ist „${esc(v)}“, das ist kein gültiges Datum. Bitte neu eintragen, sonst bleibt das Feld leer.</p>`).join('')}
     <div class="form">
       <label class="field"><span>Vertragsbeginn</span><input type="date" id="co-start" value="${esc(e.start)}"></label>
       <label class="field"><span>Mindestlaufzeit</span><select id="co-term">${opt({ 0: 'keine', 1: '1 Monat', 3: '3 Monate', 6: '6 Monate', 12: '12 Monate', 24: '24 Monate', 36: '36 Monate', 60: '5 Jahre', 120: '10 Jahre' }, e.termMonths)}</select></label>
@@ -2620,10 +2634,10 @@ function updateContractPreview() {
   const el = $('#co-preview'); if (!el || !ED || ED.mode !== 'contract') return;
   readContract();
   const i = contractInfo(Object.assign({}, ED, { amount: ED.amount || 0 }));
-  const lines = [];
+  const lines = contractBadDates(ED).map(([, l, v]) => `<span class="neg">${l}: „${esc(v)}“ ist kein gültiges Datum.</span>`);
   if (ED.amount > 0) lines.push(`Kostet umgerechnet <b>${money(i.perMonth)}</b> im Monat, <b>${money(i.perMonth * 12)}</b> im Jahr.`);
-  if (i.status === 'ended') lines.push(`Beendet am ${dDE(ED.endedAt)}.`);
-  else if (i.status === 'cancelled') lines.push(`Gekündigt, läuft bis ${dDE(ED.endedAt)}.`);
+  if (i.status === 'ended') lines.push(`Beendet am ${endText(ED)}.`);
+  else if (i.status === 'cancelled') lines.push(`Gekündigt, läuft bis ${endText(ED)}.`);
   else if (i.deadline) lines.push(`Aktuelle Laufzeit endet am <b>${dDE(i.termEnd)}</b>. Kündigen bis spätestens <b>${dDE(i.deadline)}</b> (in ${i.daysLeft} Tagen).`);
   else if (i.anytime) lines.push(`Jederzeit kündbar mit ${noticeText(ED)} Frist, frühestens zum ${dDE(i.earliestEnd)}.`);
   if (ED.match) lines.push(i.payments.length
@@ -2636,6 +2650,9 @@ function saveContract() {
   const e = ED;
   if (!e.name) return toast('Bitte einen Namen eingeben.');
   if (!(e.amount > 0)) return toast('Bitte einen Betrag größer als 0 eingeben.');
+  const wrong = contractBadDates(e)[0];
+  if (wrong) { const el = $('#' + wrong[0]); if (el) { el.setAttribute('aria-invalid', 'true'); el.focus(); } return toast(`${wrong[1]}: „${wrong[2]}“ ist kein gültiges Datum. Beispiel: 1.8.2029.`); }
+  if (e.noticeValue > MAX_NOTICE) return toast(`Die Kündigungsfrist darf höchstens ${MAX_NOTICE} ${{ days: 'Tage', weeks: 'Wochen', months: 'Monate' }[e.noticeUnit]} lang sein.`);
   if (e.termMonths > 0 && !e.start) return toast('Für die Mindestlaufzeit brauche ich den Vertragsbeginn.');
   const c = {}; for (const k of Object.keys(newContract())) c[k] = e[k];
   const i = DB.contracts.findIndex(x => x.id === c.id);
@@ -3065,7 +3082,7 @@ function buildExport(o) {
     const head = ['Vertrag', 'Kategorie', 'Betrag', 'Rhythmus', 'Pro Monat', 'Pro Jahr', 'Beginn', 'Laufzeit bis', 'Kündigen bis', 'Kündigungsfrist', 'Gekündigt zum', 'Letzte Zahlung', 'Vertragsnummer', 'Notiz'];
     const rows = DB.contracts.map(c => {
       const i = contractInfo(c);
-      return [c.name, c.category, C(c.amount), INTERVALS[c.interval], C(i.perMonth), C(i.perMonth * 12), c.start ? D(c.start) : '', i.termEnd ? D(i.termEnd) : '', i.deadline ? D(i.deadline) : (i.anytime ? 'jederzeit' : ''), noticeText(c), c.endedAt ? D(c.endedAt) : '', i.last ? D(i.last.date) : '', c.number, c.note];
+      return [c.name, c.category, C(c.amount), INTERVALS[c.interval], C(i.perMonth), C(i.perMonth * 12), isoOk(c.start) ? D(c.start) : '', i.termEnd ? D(i.termEnd) : '', i.deadline ? D(i.deadline) : (i.anytime ? 'jederzeit' : ''), noticeText(c), c.endedAt ? (isoOk(c.endedAt) ? D(c.endedAt) : c.endedAt) : '', i.last ? D(i.last.date) : '', c.number, c.note];
     });
     return { name: 'vertraege', head, rows };
   }
@@ -5649,8 +5666,8 @@ function exportPanel() {
 }
 
 function deadlineChip(c, i) {
-  if (i.status === 'ended') return `<span class="chip">beendet ${dDE(c.endedAt)}</span>`;
-  if (i.status === 'cancelled') return `<span class="chip ok">gekündigt zum ${dDE(c.endedAt)}</span>`;
+  if (i.status === 'ended') return `<span class="chip">beendet ${endText(c)}</span>`;
+  if (i.status === 'cancelled') return `<span class="chip ok">gekündigt zum ${endText(c)}</span>`;
   if (i.deadline) return `<span class="chip ${i.level === 'crit' ? 'crit' : i.level === 'warn' ? 'warn' : ''}">kündigen bis ${dDE(i.deadline)}</span><span class="sub">${i.daysLeft === 0 ? 'heute' : 'in ' + i.daysLeft + ' Tagen'} · Laufzeit bis ${dDE(i.termEnd)}</span>`;
   if (i.anytime) return `<span class="chip">jederzeit kündbar</span><span class="sub">Frist ${noticeText(c)}</span>`;
   return '<span class="muted">–</span>';
@@ -6004,10 +6021,10 @@ Views.vertraege = () => {
   const cats = Object.entries(byCat).sort((a, b) => b[1] - a[1]);
   const year = UI.coPer === 'year', per = x => year ? x * 12 : x;
   const row = ({ c, i }) => { const off = i.status === 'ended', byDate = off && !c.expired; return `<tr class="${off ? 'ghost' : ''}">
-      <td class="ghost-keep"><input type="checkbox" id="coexp-${slug(c.id)}" data-coexp="${esc(c.id)}" ${off ? 'checked' : ''} ${byDate ? 'disabled' : ''} aria-label="${esc(c.name)} ausgelaufen" title="${byDate ? `Beendet am ${dDE(c.endedAt)} (im Vertrag eingetragen)` : 'Ausgelaufen: wird ausgegraut und nicht mehr mitgerechnet'}"></td>
+      <td class="ghost-keep"><input type="checkbox" id="coexp-${slug(c.id)}" data-coexp="${esc(c.id)}" ${off ? 'checked' : ''} ${byDate ? 'disabled' : ''} aria-label="${esc(c.name)} ausgelaufen" title="${byDate ? `Beendet am ${endText(c)} (im Vertrag eingetragen)` : 'Ausgelaufen: wird ausgegraut und nicht mehr mitgerechnet'}"></td>
       <td>${c.category ? catIcon(c.category) + ' ' : ''}<b>${esc(c.name)}</b> <button class="icon ghost-keep" data-coedit="${esc(c.id)}" aria-label="Vertrag ${esc(c.name)} bearbeiten" title="Bearbeiten">✎</button>${c.category ? `<span class="sub">${esc(c.category)}</span>` : ''}${c.number ? `<span class="sub">Nr. ${esc(c.number)}</span>` : ''}${c.contact ? `<details class="sub contact"><summary>Kontakt</summary><div class="contact-text">${linkify(c.contact)}</div></details>` : ''}</td>
       <td class="r num">${money(c.amount)}<span class="sub">${INTERVALS[c.interval]}</span></td>
-      <td>${c.expired ? '<span class="chip">ausgelaufen</span>' : deadlineChip(c, i)}</td>
+      <td>${c.expired ? '<span class="chip">ausgelaufen</span>' : deadlineChip(c, i)}${contractBadDates(c).map(([, l, v]) => `<span class="sub neg">${l} „${esc(v)}“ ist kein gültiges Datum</span>`).join('')}</td>
       <td>${i.last ? `<span class="num">${dDE(i.last.date)}</span>${i.priceChanged ? `<span class="chip warn" title="Vertrag: ${money(c.amount)}">jetzt ${money(-i.last.amount)}</span>` : ''}<span class="sub">${i.payments.length} Zahlungen${i.nextPayment && !off ? ' · nächste ≈ ' + dDE(i.nextPayment) : ''}</span>` : `<span class="muted">${c.match ? 'keine Zahlungen gefunden' : 'nicht verknüpft'}</span>`}</td>
       <td class="r num per">${money(per(i.perMonth))}</td></tr>`; };
   const shown = running.concat(UI.coShowEnded === false ? [] : ended);
