@@ -3432,7 +3432,8 @@ function csvPanel() {
     const lastDate = dates[dates.length - 1], sameDay = withBal.filter(t => t.date === lastDate);
     const ref = sameDay.length ? (asc ? sameDay[sameDay.length - 1] : sameDay[0]) : null;
     if (ref) {
-      const app = (isNew ? 0 : balance(st.acct, lastDate)) + fresh.filter(t => t.date <= lastDate).reduce((s, t) => s + t.amount, 0);
+      const removed = !isNew && st.replace ? DB.tx.filter(t => t.acct === st.acct && t.date >= dates[0] && t.date <= lastDate).reduce((s, t) => s + t.amount, 0) : 0;
+      const app = (isNew ? 0 : balance(st.acct, lastDate)) - removed + fresh.filter(t => t.date <= lastDate).reduce((s, t) => s + t.amount, 0);
       const diff = ref.balance - app; st.balDiff = diff;
       balInfo = diff === 0 ? `<p class="pos">Saldo am ${dDE(lastDate)} laut Datei ${money(ref.balance)} stimmt nach dem Import mit der App überein.</p>`
         : `<div class="notice">Saldo am ${dDE(lastDate)} laut Datei <b>${money(ref.balance)}</b>, in der App nach dem Import <b>${money(app)}</b>. Differenz ${money(diff)}.
@@ -3482,7 +3483,11 @@ function csvPanel() {
         if (isNew || !dates.length) return '';
         const inRange = DB.tx.filter(t => t.acct === st.acct && t.date >= dates[0] && t.date <= dates[dates.length - 1]);
         if (!inRange.length) return '';
-        const hint = !st.replace && dups.length < r.tx.length / 2 ? ' <b>Empfohlen</b>, weil die meisten Zeilen nicht zu den vorhandenen Buchungen passen (z. B. Kreditkonto: Bank bucht Rate und Zinsen getrennt).' : '';
+        // Gemessen an den vorhandenen Buchungen: Ein Auszug mit vielen neuen Zeilen ist kein Grund, sie zu ersetzen
+        const keep = replacePairs(inRange, r.tx), lost = inRange.filter(t => !keep.has(t.id) && ((t.category && !t.byRule) || (t.tags || []).length || (t.files || []).length || (t.splits || []).length)).length;
+        const hint = (!st.replace && keep.size < inRange.length / 2 ? ' <b>Empfohlen</b>, weil die meisten vorhandenen Buchungen nicht zur Datei passen (z. B. Kreditkonto: Bank bucht Rate und Zinsen getrennt).' : '')
+          + (keep.size ? ` ${keep.size === 1 ? 'Eine Buchung' : keep.size + ' Buchungen'} mit gleichem Betrag (±3 Tage) ${keep.size === 1 ? 'behält' : 'behalten'} Kategorie, Tags, Aufteilung und Belege.` : '')
+          + (lost ? ` <b>Achtung:</b> ${lost === 1 ? 'Eine Buchung' : lost + ' Buchungen'} mit Kategorie, Tags, Aufteilung oder Beleg ${lost === 1 ? 'passt' : 'passen'} zu keiner Zeile und ${lost === 1 ? 'fällt' : 'fallen'} weg.` : '');
         return `<label class="row"><input type="checkbox" id="csv-replace" ${st.replace ? 'checked' : ''}> <span>Kontoauszug ist maßgeblich: die ${inRange.length} vorhandenen Buchungen vom ${dDE(dates[0])} bis ${dDE(dates[dates.length - 1])} durch die Datei ersetzen. Umbuchungen aus anderen Konten werden neu zugeordnet.${hint}</span></label>`;
       })()}
       ${known ? `<p class="muted">${known} ${known === 1 ? 'Buchung ist' : 'Buchungen sind'} schon importiert und ${known === 1 ? 'wird' : 'werden'} übersprungen.</p>` : ''}
@@ -3686,6 +3691,23 @@ function undoImport(id) {
   DB.imports = DB.imports.filter(x => x.id !== id);
   return out;
 }
+/* Ersetzen-Modus: Welche vorhandene Buchung (list) ist welche Zeile der Datei? Gleicher Schlüssel (auch mit von Hand geändertem
+   Betrag, solange daran keine Umbuchung oder Aufteilung hängt), sonst gleicher Betrag und höchstens 3 Tage auseinander: erst mit
+   ähnlichem Text, dann höchstens einen Tag auseinander. Bei Umbuchungen darf der Text immer abweichen, weil eine erzeugte
+   Gegenbuchung den Text des anderen Kontos trägt. Jede Zeile wird höchstens einmal vergeben. Liefert Buchungs-Id → Zeile. */
+function replacePairs(list, rows) {
+  const pairs = new Map(), used = new Set(), byKey = new Map(rows.map(r => [r.key, r]));
+  for (const t of list) { const r = byKey.get(t.key); if (r && !used.has(r) && (r.amount === t.amount || !(t.link || t.transfer || (t.splits || []).length))) { pairs.set(t.id, r); used.add(r); } }
+  const words = x => new Set([x.payee, x.payeeOrig, x.memo].join(' ').toLowerCase().match(/[a-zäöüß]{3,}/g) || []);
+  const text = new Map([...list, ...rows].map(x => [x, words(x)])), alike = (a, b) => { const x = text.get(a), y = text.get(b); return !x.size || !y.size || [...x].some(w => y.has(w)); };
+  for (const ok of [alike, (t, r, d) => d <= 1 || !!t.transfer]) for (let d = 0; d <= 3; d++) for (const t of list) {
+    if (pairs.has(t.id)) continue;
+    const r = rows.find(r => !used.has(r) && r.amount === t.amount && Math.abs(daysBetween(r.date, t.date)) === d && ok(t, r, d));
+    if (r) { pairs.set(t.id, r); used.add(r); }
+  }
+  return pairs;
+}
+const isPlain = t => !t.transfer && !t.link && !t.category && !(t.splits || []).length;   // noch ohne Zuordnung
 async function commitCSV(stArg, opts = {}) {
   const st = stArg || UI.csv; if (!st || !st.acct) return;
   if (st.acct !== '__new' && !DB.accounts[st.acct]) return toast('Das Zielkonto gibt es nicht mehr. Bitte oben ein anderes wählen.');
@@ -3704,15 +3726,26 @@ async function commitCSV(stArg, opts = {}) {
   const r = csvTx(st), fresh = csvFresh(st, r), impId = newImpId(), added = [];
   // Ersetzen-Modus: vorhandene Buchungen im Zeitraum entfernen; Quellen von Umbuchungen merken
   const sources = []; let removedN = 0;
+  // Passt eine Buchung zu einer Zeile, bekommt sie deren Daten und behält Kategorie, Tags, Aufteilung, Belege und Umbuchung
+  const kept = [];
   if (st.replace && r.tx.length) {
     const ds = r.tx.map(t => t.date).sort(), from = ds[0], to = ds[ds.length - 1];
-    const gone = DB.tx.filter(t => t.acct === st.acct && t.date >= from && t.date <= to);
+    const inRange = DB.tx.filter(t => t.acct === st.acct && t.date >= from && t.date <= to), pairs = replacePairs(inRange, r.tx);
+    for (const t of inRange) {
+      const row = pairs.get(t.id); if (!row) continue;
+      if (row.key !== t.key) { t.payee = row.payee || t.payee; t.memo = row.memo || t.memo; delete t.payeeOrig; }
+      // Ab jetzt echte Bankbuchung: Zwei zusammen von Hand angelegte Seiten sind keine Kopien voneinander mehr
+      const twin = t.copyOf && DB.tx.find(x => x.id === t.copyOf); if (twin && twin.copyOf === t.id) delete twin.copyOf;
+      Object.assign(t, { imp: impId, key: row.key, date: row.date, amount: row.amount }); delete t.gen; delete t.copyOf; kept.push(t);
+    }
+    for (const row of pairs.values()) { const k = fresh.indexOf(row); if (k >= 0) fresh.splice(k, 1); }
+    const gone = inRange.filter(t => !pairs.has(t.id));
     for (const t of gone) {
       const src = t.gen ? DB.tx.find(x => x.id === t.gen) : t.link ? DB.tx.find(x => x.id === t.link) : null;
       if (src && src.acct !== st.acct) { if (src.link === t.id) delete src.link; sources.push(src); }
     }
     const goneIds = new Set(gone.map(t => t.id));
-    DB.tx = DB.tx.filter(t => !goneIds.has(t.id)); removedN = gone.length;
+    DB.tx = DB.tx.filter(t => !goneIds.has(t.id)); removedN = inRange.length;
   }
   let upgraded = 0;
   const skipped = r.tx.filter(t => t.dup && !t.known && !fresh.includes(t) && !DB.tx.some(x => x.id === t.dupId && x.gen)).length;
@@ -3729,22 +3762,22 @@ async function commitCSV(stArg, opts = {}) {
   let relinked = 0;
   if (st.replace) {
     const cand = [...new Set([...sources, ...DB.tx.filter(x => x.acct !== st.acct && !x.link && (x.transfer === st.acct || (x.splits || []).some(s => s.transfer === st.acct)))])];
-    for (const n of added) {
+    for (const n of [...added, ...kept.filter(t => isPlain(t) || (t.byRule && !t.transfer && !t.link))]) {
       const src = cand.find(x => !x.link && x.amount === -n.amount && Math.abs(daysBetween(x.date, n.date)) <= 3);
       if (!src) continue;
       if (src.splits && src.splits.length) { src.splits = []; src.category = ''; }
       src.transfer = st.acct; src.link = n.id;
-      n.transfer = src.acct; n.link = src.id; n.category = '';
+      n.transfer = src.acct; n.link = src.id; n.category = ''; delete n.byRule;
       relinked++;
     }
   }
   const merged = dedupeTransfers(DB);
-  const ruled = applyRules(added.filter(n => !n.transfer)).length;
+  const ruled = applyRules([...added, ...kept.filter(isPlain)].filter(n => !n.transfer)).length;
   const ppLinked = ppRelink();
   if (st.fixOpen && st.balDiff && !DB.accounts[st.acct].locked) DB.accounts[st.acct].opening = (DB.accounts[st.acct].opening || 0) + st.balDiff;
   DB.tx.sort((a, b) => a.date.localeCompare(b.date) || a.id - b.id);
   DB.csvMaps = DB.csvMaps || {}; DB.csvMaps[(st.rows[st.headerIdx] || []).join('|')] = { map: st.map };
-  DB.imports.push({ id: impId, file: st.file, date: new Date().toISOString(), count: added.length });
+  DB.imports.push({ id: impId, file: st.file, date: new Date().toISOString(), count: added.length + kept.length });
   save();   // erst speichern, dann hochladen: hängt das Hochladen, ist der Import trotzdem gesichert
   await archiveImported(st, st.acct);
   const acct = st.acct; if (UI.csv === st) UI.csv = null; save();
