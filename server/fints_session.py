@@ -146,6 +146,7 @@ def start(body, state_dir, pin=None, on_ok=None, on_fail=None):
     if mode not in ('test', 'fetch'):
         raise ValueError('Unbekannter Modus.')
     cfg = {k: str(body.get(k) or '').strip() for k in ('blz', 'url', 'login', 'customer', 'mechanism', 'since')}
+    cfg['gaps'] = [g for g in body.get('gaps') or [] if isinstance(g, dict)] if isinstance(body.get('gaps'), list) else []
     pin = pin if pin is not None else str(body.get('pin') or '')
     if not re.fullmatch(r'\d{8}', cfg['blz']):
         raise ValueError('Die Bankleitzahl hat 8 Ziffern.')
@@ -199,6 +200,20 @@ def _handle_tan(s, client, res):
         reply = s.wait('tan', 'Die Bank möchte eine Freigabe.', ask)
         res = client.send_tan(res, '' if ask['decoupled'] else str(reply.get('tan') or '').strip())
     return res
+
+
+def _acct_since(gaps, iban, number, since):
+    """Beginn für ein Konto: eigenes Datum, wenn dort Umsätze fehlen (gaps aus der App), sonst das gemeinsame"""
+    def norm(v):
+        return re.sub(r'\s', '', str(v or '')).upper()
+    for g in gaps:
+        num = norm(g.get('number')).lstrip('0')
+        if (norm(g.get('iban')) and norm(g.get('iban')) == norm(iban)) or (not norm(g.get('iban')) and num and num == norm(number).lstrip('0')):
+            try:
+                return min(date.today(), date.fromisoformat(str(g.get('since') or '')))
+            except ValueError:
+                continue
+    return since
 
 
 def _money(amount_obj):
@@ -428,45 +443,62 @@ def run(s, cfg, pin, state_dir):
                     since = None
             since = since or (date.today() - timedelta(days=90))
 
-            def fetch(acc, row):
+            def fetch(acc, row, start):
                 s.step(f'Saldo {row["iban"] or row["number"]} …')
                 bal = _handle_tan(s, client, client.get_balance(acc))
                 if bal is not None:
                     bd = getattr(bal, 'date', None)
                     row['balance'] = {'amount': _money(getattr(bal, 'amount', None)),
                                       'date': bd.isoformat() if hasattr(bd, 'isoformat') else date.today().isoformat()}
-                s.step(f'Umsätze {row["iban"] or row["number"]} seit {since:%d.%m.%Y} …')
+                s.step(f'Umsätze {row["iban"] or row["number"]} seit {start:%d.%m.%Y} …')
                 try:
-                    txs = _handle_tan(s, client, client.get_transactions(acc, since, date.today()))
+                    txs = _handle_tan(s, client, client.get_transactions(acc, start, date.today()))
                     row['tx'] = [_tx_row(t) for t in (txs or [])]
                 except Exception as e:
                     if not _no_mt940(e):
                         raise
-                    res = _handle_tan(s, client, _get_camt(client, acc, since, date.today()))
+                    res = _handle_tan(s, client, _get_camt(client, acc, start, date.today()))
                     booked = res[0] if isinstance(res, (tuple, list)) and res else []
                     row['tx'] = _camt_rows(booked)
 
+            def fetch_twice(acc, row, start):
+                for attempt in (1, 2):
+                    n0 = len(msgs)
+                    try:
+                        fetch(acc, row, start)
+                        row['since'], row['error'] = start.isoformat(), None  # der erste Versuch kann gescheitert sein
+                        break
+                    except (Cancelled, TimeoutError):
+                        raise
+                    except Exception as e:
+                        new = msgs[n0:]
+                        row['error'] = _friendly(e, new)
+                        # Hat die Bank die Sitzung für ungültig erklärt, einmal neu verbinden und wiederholen
+                        if attempt == 1 and _dialog_broken(e, new):
+                            s.step('Die Bank hat die Sitzung beendet, verbinde neu …')
+                            _close(client)
+                            _open(s, client)
+
+            far, late = date.today() - timedelta(days=90), []
             for acc in accounts:
                 row = {'iban': getattr(acc, 'iban', '') or '', 'number': getattr(acc, 'accountnumber', '') or '',
                        'bic': getattr(acc, 'bic', '') or '', 'balance': None, 'tx': [], 'error': None}
                 if s.mode == 'fetch':
-                    for attempt in (1, 2):
-                        n0 = len(msgs)
-                        try:
-                            fetch(acc, row)
-                            break
-                        except (Cancelled, TimeoutError):
-                            raise
-                        except Exception as e:
-                            new = msgs[n0:]
-                            # Hat die Bank die Sitzung für ungültig erklärt, einmal neu verbinden und wiederholen
-                            if attempt == 1 and _dialog_broken(e, new):
-                                s.step('Die Bank hat die Sitzung beendet, verbinde neu …')
-                                _close(client)
-                                _open(s, client)
-                                continue
-                            row['error'] = _friendly(e, new)
+                    start = _acct_since(cfg['gaps'], row['iban'], row['number'], since)
+                    row['since'] = start.isoformat()  # die App merkt sich, was noch fehlt
+                    fetch_twice(acc, row, start)
+                    if row['error'] and start < far:
+                        late.append((acc, row))
                 result['accounts'].append(row)
+            # Viele Banken liefern höchstens 90 Tage: gescheiterte Konten mit längerem Zeitraum am Ende noch einmal kürzer.
+            # Scheitert auch das, bleibt alles andere erhalten.
+            try:
+                for acc, row in late:
+                    fetch_twice(acc, row, far)
+            except Cancelled:
+                raise
+            except Exception as e:
+                _flog.warning('Abruf ab 90 Tagen abgebrochen: %s', type(e).__name__)
         finally:
             _close(client)
         # Zustand ohne PIN merken (System-ID, TAN-Verfahren), damit die Bank das Gerät wiedererkennt
