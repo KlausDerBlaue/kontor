@@ -3109,24 +3109,70 @@ const CSV_GUESS = {
 };
 function parseCSV(text) {
   const sample = text.split(/\r?\n/).slice(0, 40).join('\n');
-  let sep = ';', best = -1;
-  for (const d of [';', ',', '\t']) {
-    const counts = splitCSV(sample, d).map(r => r.length).filter(n => n > 1);
-    if (!counts.length) continue;
-    const freq = {}; counts.forEach(n => freq[n] = (freq[n] || 0) + 1);
-    const [mode, cnt] = Object.entries(freq).sort((a, b) => b[1] - a[1])[0];
-    if (cnt * mode > best) { best = cnt * mode; sep = d; }
-  }
+  const guess = rowsOf => {
+    let sep = ';', best = -1;
+    for (const d of [';', ',', '\t']) {
+      const counts = rowsOf(d).map(r => r.length).filter(n => n > 1);
+      if (!counts.length) continue;
+      const freq = {}; counts.forEach(n => freq[n] = (freq[n] || 0) + 1);
+      const [mode, cnt] = Object.entries(freq).sort((a, b) => b[1] - a[1])[0];
+      if (cnt * mode > best) { best = cnt * mode; sep = d; }
+    }
+    return sep;
+  };
+  // Zweimal zählen: ohne alles zwischen zwei Anführungszeichen, und so, wie die Datei gelesen wird. Sind sich beide nicht einig,
+  // gilt das Trennzeichen, bei dem weniger Anführungszeichen mitten im Text übrig bleiben
+  const bare = sample.replace(/"[^"]*"?/g, '').split('\n');
+  const a = guess(d => bare.map(l => l.split(d))), b = guess(d => splitCSV(sample, d));
+  const stray = d => sample.replace(new RegExp(`(^|[${d}\\n])[ \\t]*"[^"]*(?:""[^"]*)*"(?=[ \\t]*(?:[${d}\\n]|$))`, 'g'), '$1').split('"').length;
+  const sep = a !== b && stray(a) < stray(b) ? a : b;
   return { sep, rows: splitCSV(text, sep) };
 }
+/* Anführungszeichen umschließen ein Feld nur, wenn das öffnende am Feldanfang steht und das schließende direkt vor Trennzeichen
+   oder Zeilenende. Jedes andere gehört zum Text („Monitor 24" schwarz“): Es fällt weg, verschluckt aber keine weiteren Zeilen.
+   Ein Paar mitten im Text schützt ein Trennzeichen dazwischen nur, wenn die Zeile bloß so die richtige Zahl von Spalten hat. */
 function splitCSV(text, sep) {
-  const rows = []; let row = [], cell = '', q = false;
+  const rows = []; let row = [], cell = '', rowQuoted = false;
+  const after = new RegExp(`[ \\t]*(?:${sep === '\t' ? '\\t' : sep}|[\\r\\n]|$)`, 'y'), nl = /[\r\n]/g;
+  const eolAt = i => { nl.lastIndex = i; const m = nl.exec(text); return m ? m.index : text.length; }, lineAt = i => text.slice(i, eolAt(i));
+  // Schließendes Anführungszeichen ab i: das letzte der nächsten Gruppe mit ungerader Anzahl („""“ steht für ein Zeichen im Text).
+  // Die letzte gefundene Gruppe wird gemerkt, sonst liefe die Suche bei vielen offenen Zeichen immer wieder durch die ganze Datei.
+  let from = 0, to = -1, close = -1;
+  const closeAt = i => {
+    if (i >= from && i <= to) return close;
+    from = i;
+    for (let k = text.indexOf('"', i); ; k = text.indexOf('"', k)) {
+      if (k < 0) { to = text.length; return close = -1; }
+      const s = k; while (text[k] === '"') k++;
+      if ((k - s) % 2) { to = s; return close = k - 1; }
+    }
+  };
+  // Umschlossenes Feld ab i. Reicht es über das Zeilenende, obwohl diese und die nächste Zeile für sich schon alle Spalten haben,
+  // ist es kein mehrzeiliger Text, sondern ein einzelnes Anführungszeichen am Feldanfang.
+  const quotedAt = i => {
+    let k = i + 1; while (text[k] === '"') k++;
+    const end = (k - i) % 2 ? closeAt(k) : k - 1; after.lastIndex = end + 1;
+    if (end < 0 || !after.test(text)) return null;
+    const eol = eolAt(i), here = text.slice(i, eol), next = eol + (text[eol] === '\r' && text[eol + 1] === '\n' ? 2 : 1), cols = rows.length ? rows[rows.length - 1].length : 0;
+    if (end >= eol && !rowQuoted && cols > 1 && row.length + here.split(sep).length === cols && lineAt(next).split(sep).length === cols) return null;
+    return text.slice(i + 1, end);
+  };
+  const whole = new RegExp(`(^|${sep === '\t' ? '\\t' : sep})[ \\t]*"[^"]*(?:""[^"]*)*"[ \\t]*(?=${sep === '\t' ? '\\t' : sep}|$)`, 'g');
+  const innerAt = i => {
+    const cols = rows.length ? rows[rows.length - 1].length : 0, here = lineAt(i), end = here.indexOf('"', 1);
+    if (cols < 2 || end < 0 || !here.slice(0, end).includes(sep)) return null;
+    const n = s => row.length + s.split(sep).length;
+    return n(here.replace(/"[^"]*"/g, '')) === cols && n(('x' + here).replace(whole, '$1')) !== cols ? here.slice(1, end) : null;
+  };
   for (let i = 0; i < text.length; i++) {
     const c = text[i];
-    if (q) { if (c === '"') { if (text[i + 1] === '"') { cell += '"'; i++; } else q = false; } else cell += c; }
-    else if (c === '"') q = true;
+    if (c === '"') {
+      const m = cell.trim() ? null : quotedAt(i), inner = m != null ? null : innerAt(i);
+      if (inner != null) { cell += inner; i += inner.length + 1; }
+      else if (m != null) { cell += m.replace(/""/g, '"'); i += m.length + 1; rowQuoted = true; }
+    }
     else if (c === sep) { row.push(cell); cell = ''; }
-    else if (c === '\n' || c === '\r') { if (c === '\r' && text[i + 1] === '\n') i++; row.push(cell); rows.push(row); row = []; cell = ''; }
+    else if (c === '\n' || c === '\r') { if (c === '\r' && text[i + 1] === '\n') i++; row.push(cell); rows.push(row); row = []; cell = ''; rowQuoted = false; }
     else cell += c;
   }
   if (cell || row.length) { row.push(cell); rows.push(row); }
@@ -3218,12 +3264,14 @@ function csvTx(st) {
     return true;
   };
   st.rows.slice(0, st.headerIdx).forEach(sumLine);
+  const amtCols = [m.amount, m.debit, m.credit].filter(i => i !== undefined);
   data.forEach((r, k) => {
     if (r.length < 2) return;
     if (sumLine(r)) return;
     const line = st.headerIdx + k + 2;
     const date = m.date !== undefined ? parseDateAny(r[m.date], order) : null;
     if (!date) { if (r.filter(Boolean).length > 2) errors.push(`Zeile ${line}: Datum fehlt oder unlesbar`); return; }
+    if (amtCols.length && amtCols.every(i => r[i] === undefined || (!r[i].trim() && r.slice(head.length).some(Boolean)))) { errors.push(`Zeile ${line}: Betrag fehlt`); return; }
     let amount;
     try {
       if (m.amount !== undefined && r[m.amount] !== '') amount = csvAmount(r[m.amount]);
@@ -4540,8 +4588,8 @@ const Drop = {
       const sug = st.suggestion, strong = sug && (sug.strong || /^Die IBAN ist bei diesem Konto|^Die Kontonummer passt/.test(sug.why));
       if (!strong) return inbox(sug ? `Vermutlich „${sug.acct}“ (${sug.why}). Bitte bestätigen.` : 'Kein Konto erkannt: Weder IBAN noch Kontonummer passen zu einem Konto.');
       if (!(st.map.date !== undefined && (st.map.amount !== undefined || st.map.debit !== undefined || st.map.credit !== undefined))) return inbox('Spalten für Datum oder Betrag nicht erkannt.');
-      const msg = await commitCSV(st, { auto: true });
-      return msg ? { name: f.name, msg } : inbox('Import abgebrochen.');
+      const bad = csvTx(st).errors.length, msg = await commitCSV(st, { auto: true });
+      return msg ? { name: f.name, msg: msg + (bad ? ` Achtung: ${bad === 1 ? 'Eine Zeile war' : bad + ' Zeilen waren'} nicht lesbar und ${bad === 1 ? 'fehlt' : 'fehlen'}.` : '') } : inbox('Import abgebrochen.');
     }
     if (f.kind === 'pdf') {
       const info = await this.api(`drop/pdf?box=&name=${encodeURIComponent(f.name)}`);
