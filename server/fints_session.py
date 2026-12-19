@@ -226,6 +226,8 @@ def _tx_row(t):
     d = t.data
     day = d.get('date') or d.get('entry_date')
     amount = _money(d.get('amount'))
+    if amount and d.get('status') == 'RC':   # Storno einer Gutschrift: Das Geld geht wieder ab, mt940 lässt den Betrag positiv
+        amount = -abs(amount)
     payee = (d.get('applicant_name') or '').strip()
     purpose = d.get('purpose') or ''
     if isinstance(purpose, (list, tuple)):
