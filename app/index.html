@@ -2587,16 +2587,21 @@ function contractInfo(src) {
   i.payments = pay; i.last = past[past.length - 1] || null;
   i.priceChanged = !!(i.last && Math.abs(i.last.amount) !== c.amount);
   i.nextPayment = pay.find(t => t.date > TODAY)?.date || (i.last ? addInterval(i.last.date, c.interval) : null);
-  const back = end => c.noticeUnit === 'months' ? addMonths(end, -c.noticeValue) : addDays(end, -(c.noticeUnit === 'weeks' ? 7 : 1) * c.noticeValue);
+  // Letzter Tag, an dem die Frist noch bis zum Ende abläuft. Bei Monaten zählt auch der Weg über den Folgetag:
+  // Ende 30.06., ein Monat Frist ergibt den 31.05., nicht den 30.05.
+  const max = (a, b) => a > b ? a : b;
+  const back = end => c.noticeUnit === 'months' ? max(addMonths(end, -c.noticeValue), addDays(addMonths(addDays(end, 1), -c.noticeValue), -1)) : addDays(end, -(c.noticeUnit === 'weeks' ? 7 : 1) * c.noticeValue);
   if (c.expired) { i.status = 'ended'; return i; }
   if (c.endedAt) { i.status = c.endedAt <= TODAY ? 'ended' : 'cancelled'; return i; }
   i.status = 'active';
   if (c.start && c.termMonths > 0) {
-    // vom Beginn aus zählen, damit ein Ende am 31. nicht nach dem Februar auf den 28. rutscht
-    const renew = Math.max(1, c.renewMonths || 1);
-    let n = 0, end = addMonths(c.start, c.termMonths);
-    while (back(end) < TODAY && n < 600) end = addMonths(c.start, c.termMonths + ++n * renew);
-    i.termEnd = end; i.deadline = back(end); i.nextEnd = addMonths(c.start, c.termMonths + (n + 1) * renew);
+    // vom Beginn aus zählen, damit ein Ende am 31. nicht nach dem Februar auf den 28. rutscht.
+    // Der Beginn ist der erste Vertragstag, die Laufzeit endet also am Tag davor: 01.01. plus 12 Monate läuft bis 31.12.
+    // Gibt es den Tag im Zielmonat nicht (31.01. plus 1 Monat), ist dessen letzter Tag schon das Ende.
+    const renew = Math.max(1, c.renewMonths || 1), endAfter = m => { const e = addMonths(c.start, m); return e.slice(8) === c.start.slice(8) ? addDays(e, -1) : e; };
+    let n = 0, end = endAfter(c.termMonths);
+    while (back(end) < TODAY && n < 600) end = endAfter(c.termMonths + ++n * renew);
+    i.termEnd = end; i.deadline = back(end); i.nextEnd = endAfter(c.termMonths + (n + 1) * renew);
   } else if (c.noticeValue > 0) {
     i.anytime = true;
     i.earliestEnd = c.noticeUnit === 'months' ? addMonths(TODAY, c.noticeValue) : addDays(TODAY, (c.noticeUnit === 'weeks' ? 7 : 1) * c.noticeValue);
