@@ -41,12 +41,26 @@ def _path(folder):
 
 
 def _read(folder):
+    p = _path(folder)
     try:
-        with open(_path(folder), encoding='utf-8') as f:
+        with open(p, encoding='utf-8') as f:
             d = json.load(f)
-        return d if isinstance(d, dict) and isinstance(d.get('slots'), dict) else {'v': 1, 'slots': {}}
+        # Nur kaputte Fächer und Einträge auslassen, die übrigen PINs bleiben lesbar
+        d['slots'] = {n: dict(s, items={k: i for k, i in s.get('items', {}).items() if isinstance(i, dict)})
+                      for n, s in d['slots'].items() if isinstance(s, dict) and isinstance(s.get('items', {}), dict)}
+        return d
     except FileNotFoundError:
         return {'v': 1, 'slots': {}}
+    except (ValueError, KeyError, TypeError, AttributeError, RecursionError):   # kein JSON oder anders aufgebaut
+        pass
+    # Beschädigt: beiseitelegen und leer weitermachen, sonst scheitern PIN-Liste, Abruf und Passwortwechsel
+    aside = f'{p}.defekt-{datetime.now():%Y%m%d-%H%M%S}'
+    try:
+        os.replace(p, aside)
+        print(f'PIN-Tresor {p} nicht lesbar, abgelegt als {os.path.basename(aside)}. Gespeicherte PINs bitte neu eingeben.', flush=True)
+    except OSError as e:
+        print(f'PIN-Tresor {p} nicht lesbar und nicht umzubenennen: {e.strerror}', flush=True)
+    return {'v': 1, 'slots': {}}
 
 
 def _write(folder, d):
@@ -119,11 +133,14 @@ def listing(folder, slot, pw):
             for i in s['items'].values()]
 
 
-def store(folder, slot, pw, blz, login, customer, pin):
+def store(folder, slot, pw, blz, login, customer, pin, valid=lambda: True):
+    """valid: Gilt pw noch? Wurde das Passwort während des Abrufs geändert, ist das Fach schon umgeschlüsselt und würde sonst ersetzt."""
     if not pw:
         raise ValueError('Ohne Kontor-Passwort kann die PIN nicht verschlüsselt werden.')
     k = item_key(blz, login, customer)
     with LOCK:
+        if not valid():
+            raise ValueError('Das Kontor-Passwort wurde inzwischen geändert.')
         d = _read(folder)
         s = d['slots'].get(slot)
         key = _unlock(s, pw)

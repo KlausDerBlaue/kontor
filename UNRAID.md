@@ -1,8 +1,9 @@
 # Kontor auf Unraid
 
 Der Container liefert die App aus, speichert alle Daten in `/mnt/user/appdata/kontor`
-und ruft Umsätze per FinTS bei der Bank ab. Es werden keine Daten an Dritte geschickt,
-nur an deine Bank. Die PIN wird nie gespeichert.
+und ruft Umsätze per FinTS bei der Bank ab. Deine Daten gehen nur an deine Bank.
+Kurse holt der Server bei onvista, dorthin geht nur die ISIN. Die PIN wird nur gespeichert, wenn du das
+beim Abruf anhakst, und dann verschlüsselt (siehe Abschnitt 5).
 
 ## 1. Code auf den Server holen
 
@@ -123,6 +124,7 @@ PDFs müssen echten Text enthalten. Eingescannte Auszüge ohne Texterkennung lan
   Hash (PBKDF2-SHA256) in `appdata/kontor/auth.json`, nicht das Passwort. Statt Klartext in der Vorlage geht auch
   die Variable `APP_PASSWORD_HASH`; den Wert erzeugt `docker exec -it kontor python /srv/server/app.py hash`.
   **Passwort vergessen:** `appdata/kontor/auth.json` löschen, in der Vorlage ein neues Passwort eintragen, Container neu starten.
+  Ist dort `APP_PASSWORD_HASH` gesetzt, die Variable dabei leeren: Sie hat Vorrang vor dem neuen Passwort.
   Dasselbe hilft, wenn die Datei beschädigt ist: Kontor bleibt dann gesperrt, statt ohne Anmeldung zu starten.
 - Nicht ins Internet freigeben. Für den Zugriff von unterwegs WireGuard (in Unraid eingebaut) nutzen.
 - **Zugriff über VPN begrenzen:** In Kontor unter **Einstellungen → Sicherheit** wählen, was Geräte außerhalb des
@@ -178,8 +180,8 @@ Alte Images löschen mit `docker rmi kontor:0.3.0`.
 
 Der Server sichert `kontor.json` selbst nach `appdata/kontor/backups` (weitere Profile in `profile/<id>/backups`):
 
-- stündlich beim Speichern, die letzten 72 bleiben (`BACKUP_KEEP`),
-- täglich in `backups/taeglich`, die letzten 30 bleiben (`BACKUP_DAYS`),
+- stündlich beim Speichern, die letzten 72 bleiben (`BACKUP_KEEP`, 0 = alle behalten),
+- täglich in `backups/taeglich`, die letzten 30 bleiben (`BACKUP_DAYS`, 0 = alle behalten),
 - beim ersten Start einer neuen Version als `kontor-vor-<version>-<zeit>.json`, die letzten 10 bleiben.
 
 Wiederherstellen: Container stoppen, die gewünschte Sicherung als `kontor.json` nach `appdata/kontor` kopieren,
