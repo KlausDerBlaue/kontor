@@ -1952,12 +1952,16 @@ function deleteTx(id) {
 function acctForm() {
   const e = ED, a = e.orig ? DB.accounts[e.orig] : null;
   const n = a ? DB.tx.filter(t => t.acct === a.name).length : 0;
-  const types = Object.entries(ACCT_TYPES).filter(([k]) => k !== 'Invst');
+  // Quicken kennt das Depot als „Invst“. Die Auswahl zeigt dafür „Depot“, sonst griffe der Browser zum ersten Eintrag (Girokonto).
+  // Aus demselben Grund bekommt eine unbekannte Art aus einem Import ihren eigenen Eintrag, eine fehlende Art steht auf „Sonstiges“,
+  // wo die Kontenliste sie schon einordnet.
+  const types = Object.entries(ACCT_TYPES).filter(([k]) => k !== 'Invst'), shown = e.type === 'Invst' ? 'Port' : e.type || 'Oth D';
+  if (shown && !ACCT_TYPES[shown]) types.push([shown, shown]);
   return `<form id="ed-form" class="ed" novalidate>
     <div class="row spread"><h2>${a ? 'Konto bearbeiten' : 'Neues Konto'}</h2><button type="button" class="icon" data-ed="close" aria-label="Schließen">✕</button></div>
     <div class="form">
       <label class="field wide"><span>Name</span><input type="text" id="ac-name" value="${esc(e.name)}" autofocus></label>
-      <label class="field"><span>Art</span><select id="ac-type">${types.map(([k, l]) => `<option value="${k}" ${k === e.type ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
+      <label class="field"><span>Art</span><select id="ac-type">${types.map(([k, l]) => `<option value="${esc(k)}" ${k === shown ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select></label>
       <label class="field"><span>Institut</span><select id="ac-inst"><option value="">Ohne Institut</option>${Object.values(DB.institutes).sort((x, y) => x.name.localeCompare(y.name, 'de')).map(i => `<option value="${esc(i.id)}" ${i.id === e.institute ? 'selected' : ''}>${esc(i.name)}</option>`).join('')}<option value="__new">+ Neues Institut …</option></select></label>
       ${a ? '' : `<label class="field"><span>Anfangssaldo in €</span><input type="text" id="ac-open" inputmode="decimal" placeholder="0,00" value="${esc(e.openRaw || '')}"></label>`}
     </div>
@@ -2090,7 +2094,7 @@ function pensionPayForm(e) {
 function readAcct() {
   const e = ED, v = id => { const el = $('#' + id); return el ? el.value : undefined; };
   if (v('ac-name') !== undefined) e.name = v('ac-name');
-  if (v('ac-type') !== undefined) e.type = v('ac-type');
+  if (v('ac-type') !== undefined && !(e.type === 'Invst' && v('ac-type') === 'Port')) e.type = v('ac-type');   // „Depot“ bleibt, was es war
   if (v('ac-inst') !== undefined && v('ac-inst') !== '__new') e.institute = v('ac-inst');
   if (v('ac-open') !== undefined) e.openRaw = v('ac-open');
   e.rates = e.rates.map((r, i) => {
