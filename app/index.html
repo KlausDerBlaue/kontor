@@ -3847,9 +3847,25 @@ function trRows(st) {
   return st.rows.slice(1).map(r => Object.fromEntries(head.map((h, i) => [h, clean(r[i])]))).filter(x => x.date && x.transaction_id)
     .sort((a, b) => (a.datetime || a.date).localeCompare(b.datetime || b.date));
 }
-/* Zerlegt die Datei in Buchungen. side: 'cash' oder 'depot'; pair: Index der Gegenbuchung einer Umbuchung */
-function trPlan(st) {
-  const out = [], pos = {};
+/* Was im Depot schon steht und nicht aus dieser Datei kommt (frühere Exporte, Depotbestand, von Hand): Daraus ergibt sich
+   der Einstand, wenn die Datei einen Verkauf enthält, aber nicht den Kauf dazu. skip: Buchungen, die der Import ersetzt. */
+function trHeld(st, depot, skip) {
+  const ids = new Set(trRows(st).map(r => r.transaction_id));
+  return DB.tx.filter(t => t.acct === depot && t.sec && t.sec.isin && !(skip && skip.has(t.id)) && !(String(t.key || '').startsWith('tr|') && ids.has(t.key.split('|')[1])))
+    .sort((a, b) => a.date.localeCompare(b.date) || a.id - b.id);
+}
+/* Zerlegt die Datei in Buchungen. side: 'cash' oder 'depot'; pair: Index der Gegenbuchung einer Umbuchung.
+   held: Depotbuchungen aus trHeld, sie zählen bis zu ihrem Datum zum Bestand (gerechnet wie in depotPositions). */
+function trPlan(st, held = []) {
+  const out = [], pos = {}; let hi = 0;
+  const before = date => {
+    for (; hi < held.length && held[hi].date <= date; hi++) {
+      const t = held[hi], s = t.sec, p = pos[s.isin] || (pos[s.isin] = { name: s.name || s.isin, shares: 0, cost: 0 });
+      if (s.shares == null || s.shares > 0) { p.shares += s.shares || 0; p.cost += t.amount; continue; }
+      const part = p.shares > 0 ? Math.min(1, -s.shares / p.shares) : 1, costOut = Math.round(p.cost * part);
+      p.shares = Math.max(0, p.shares + s.shares); p.cost -= costOut; if (p.shares < 1e-6) { p.shares = 0; p.cost = 0; }
+    }
+  };
   const add = (side, x) => { out.push(Object.assign({ side, payee: '', memo: '', category: '' }, x)); return out.length - 1; };
   const pairUp = (key, date, amount, payee, memo, sec) => {
     const c = add('cash', { key, date, amount, payee, memo, xfer: true }), d = add('depot', { key: key + '|d', date, amount: -amount, payee, memo, xfer: true, sec });
@@ -3863,6 +3879,7 @@ function trPlan(st) {
       if (fee) add('cash', { key: `tr|${id}|fee`, date, amount: fee, payee: name || 'Trade Republic', memo: 'Gebühr · ' + desc, category: TR_CAT.fee });
       if (tax) add('cash', { key: `tr|${id}|tax`, date, amount: tax, payee: name || 'Trade Republic', memo: (tax > 0 ? 'Steuererstattung · ' : 'Steuer · ') + desc, category: TR_CAT.tax });
     };
+    before(date);
     const sym = r.symbol || name, p = pos[sym] || (pos[sym] = { name, shares: 0, cost: 0 });
     const shares = Math.abs(parseFloat(r.shares) || 0);
     const sec = r.symbol ? { isin: r.symbol, name, shares: r.type === 'SELL' ? -shares : shares, price: parseFloat(r.price) || null } : undefined;
@@ -3886,6 +3903,7 @@ function trPlan(st) {
     if (amt) add('cash', { key: `tr|${id}`, date, amount: amt, payee, memo, category: '' });
     extras();
   }
+  before('9999');
   const open = Object.values(pos).filter(p => p.shares > 0 || p.cost > 0);
   return { tx: out, open };
 }
@@ -4172,9 +4190,13 @@ function trInit(st) {
   st.tr = { cash: cash ? cash.name : '__new', depot: depot ? depot.name : '__new', cashName: 'Trade Republic', depotName: 'Trade Republic Depot', dropOld: true };
 }
 function trPanel() {
-  const st = UI.csv, o = st.tr, plan = trPlan(st), old = trOldImports(st);
+  const st = UI.csv, o = st.tr, old = trOldImports(st);
   const cashT = o.cash === '__new' ? o.cashName : o.cash, depT = o.depot === '__new' ? o.depotName : o.depot;
-  const oldIds = new Set(o.dropOld ? old.tx.map(t => t.id) : []), keys = new Set(DB.tx.filter(t => !oldIds.has(t.id)).map(t => t.key));
+  const same = cashT && cashT === depT;
+  const ovl = same ? [] : trOverlap(st, cashT, depT, false);
+  const oldIds = new Set(o.dropOld ? old.tx.map(t => t.id) : []);
+  const held = same ? [] : trHeld(st, depT, new Set([...oldIds, ...(o.dropOvl !== false ? ovl.map(t => t.id) : [])])), plan = trPlan(st, held);
+  const keys = new Set(DB.tx.filter(t => !oldIds.has(t.id)).map(t => t.key));
   const fresh = plan.tx.filter(t => !keys.has(t.key)), skip = plan.tx.length - fresh.length;
   const cash = fresh.filter(t => t.side === 'cash'), dep = fresh.filter(t => t.side === 'depot');
   const dates = plan.tx.map(t => t.date).sort();
@@ -4183,8 +4205,6 @@ function trPanel() {
   const acctSel = (id, cur, wantDepot) => `<select id="${id}">${Object.values(DB.accounts).filter(a => !loanOfAcct(a.name)).sort((a, b) => a.name.localeCompare(b.name, 'de'))
     .map(a => `<option value="${esc(a.name)}" ${a.name === cur ? 'selected' : ''}>${esc(a.name)} · ${esc(acctType(a.type))}</option>`).join('')}
     <option value="__new" ${cur === '__new' ? 'selected' : ''}>＋ Neues ${wantDepot ? 'Depot' : 'Konto'} anlegen</option></select>`;
-  const same = cashT && cashT === depT;
-  const ovl = same ? [] : trOverlap(st, cashT, depT, false);
   const show = plan.tx.slice(-12).reverse();
   return `<div class="panel csvflow">
     <div class="row spread"><h2>Trade Republic importieren</h2><span class="chip ok">Format erkannt</span></div>
@@ -4206,7 +4226,7 @@ function trPanel() {
     </section>
     <section class="step-box"><h3 class="step">3 · Prüfen und importieren</h3>
       <p><b>${cash.length}</b> Buchungen in „${esc(cashT)}“ (Summe ${money(sum(cash))}), <b>${dep.length}</b> in „${esc(depT)}“ (Summe ${money(sum(dep))}).${skip ? ` ${skip} sind schon importiert und werden übersprungen.` : ''}</p>
-      ${plan.open.length ? `<p class="muted">Offene Positionen laut Datei: ${plan.open.map(p => `${esc(p.name)} (${p.shares ? p.shares.toLocaleString('de-DE', { maximumFractionDigits: 4 }) + ' Stk., ' : ''}Einstand ${money(p.cost)})`).join(', ')}.</p>` : '<p class="muted">Laut Datei sind alle Wertpapiere verkauft, das Depot steht danach auf 0 €.</p>'}
+      ${plan.open.length ? `<p class="muted">Offene Positionen ${held.length ? 'nach dem Import, mit dem Bestand im Depot' : 'laut Datei'}: ${plan.open.map(p => `${esc(p.name)} (${p.shares ? p.shares.toLocaleString('de-DE', { maximumFractionDigits: 4 }) + ' Stk., ' : ''}Einstand ${money(p.cost)})`).join(', ')}.</p>` : `<p class="muted">${held.length ? 'Nach dem Import sind' : 'Laut Datei sind'} alle Wertpapiere verkauft, das Depot steht danach auf 0 €.</p>`}
       <div class="table-wrap"><table><thead><tr><th>Datum</th><th>Konto</th><th>Empfänger</th><th>Kategorie</th><th class="r">Betrag</th></tr></thead><tbody>
         ${show.map(t => `<tr class="${keys.has(t.key) ? 'inactive' : ''}"><td class="num">${dDE(t.date)}</td><td>${t.side === 'cash' ? 'Cash' : 'Depot'}</td><td>${esc(t.payee)}<span class="sub clip" title="${esc(t.memo)}">${esc(t.memo)}</span></td>
           <td>${t.xfer ? `<span class="chip ${t.amount < 0 ? 'tout' : 'tin'}">${t.amount < 0 ? '→ ' : '← '}${t.side === 'cash' ? 'Depot' : 'Cash'}</span>` : esc(t.category || '–')}</td><td class="r num ${moneyCls(t.amount)}">${money(t.amount)}</td></tr>`).join('')}
@@ -4254,7 +4274,7 @@ async function commitTR(stArg, opts = {}) {
     }
     DB.tx = DB.tx.filter(t => !gone.has(t.id));
   }
-  const plan = trPlan(st), keys = new Set(DB.tx.map(t => t.key)), impId = newImpId(), byIdx = {}, added = [];
+  const plan = trPlan(st, trHeld(st, depA)), keys = new Set(DB.tx.map(t => t.key)), impId = newImpId(), byIdx = {}, added = [];
   plan.tx.forEach((t, i) => {
     if (keys.has(t.key)) return;
     const nt = { id: ++DB.seq, imp: impId, key: t.key, acct: t.side === 'cash' ? cashA : depA, date: t.date, amount: t.amount, payee: t.payee, memo: t.memo,
