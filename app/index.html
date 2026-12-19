@@ -1677,6 +1677,7 @@ function catFilterOptions(cur) {
   return catTree().map(({ c, depth, kids }) => `<option value="${esc(c)}" ${c === cur ? 'selected' : ''}>${'\u00a0'.repeat(depth * 5)}${esc(depth ? c.split(':').pop() : c)}${kids ? ' (gesamt)' : ''}</option>`).join('');
 }
 const years = () => [...new Set(DB.tx.map(t => t.date.slice(0, 4)))].sort().reverse();
+const startYear = ys => ys.find(y => y <= TODAY.slice(0, 4)) || ys[0];   // Vorauswahl: eine künftige Buchung soll nicht das nächste Jahr öffnen
 function allCategories() {
   const set = new Set(Object.keys(DB.categories));
   for (const t of DB.tx) { if (t.category) set.add(t.category); for (const s of t.splits || []) if (s.category) set.add(s.category); }
@@ -2591,8 +2592,9 @@ function addMonths(ds, n) {
 }
 function addDays(ds, n) { const t = new Date(ds + 'T00:00:00Z'); t.setUTCDate(t.getUTCDate() + n); return t.toISOString().slice(0, 10); }
 const daysBetween = (a, b) => Math.round((new Date(b + 'T00:00:00Z') - new Date(a + 'T00:00:00Z')) / 864e5);
-const addInterval = (ds, iv) => iv === 'weekly' ? addDays(ds, 7) : addMonths(ds, INTERVAL_MONTHS[iv] || 1);
+const addInterval = (ds, iv, n = 1) => iv === 'weekly' ? addDays(ds, 7 * n) : addMonths(ds, (INTERVAL_MONTHS[iv] || 1) * n);
 const perMonth = c => c.interval === 'weekly' ? Math.round(c.amount * 52 / 12) : Math.round(c.amount / (INTERVAL_MONTHS[c.interval] || 1));
+const perYear = c => c.interval === 'weekly' ? c.amount * 52 : c.amount * 12 / (INTERVAL_MONTHS[c.interval] || 1);   // nicht aus dem gerundeten Monatswert
 function newContract(extra) {
   return Object.assign({ id: 'c' + Date.now() + Math.floor(Math.random() * 1000), name: '', match: '', category: '', acct: '', amount: 0, interval: 'monthly',
     start: '', termMonths: 0, renewMonths: 1, noticeValue: 1, noticeUnit: 'months', remind: 30, number: '', note: '', contact: '', endedAt: '', expired: false }, extra || {});
@@ -2617,11 +2619,12 @@ function contractInfo(src) {
   // Mit einem ungültigen Datum (aus älteren Versionen oder beim Tippen) zu rechnen ließe jede Ansicht abstürzen: Ein solcher Beginn
   // zählt wie keiner, ein solches Kündigungsdatum als Monatsende. Dasselbe gilt für eine Frist von Millionen Tagen.
   const c = Object.assign({}, src, { start: isoOk(src.start) ? src.start : '', endedAt: isoOk(src.endedAt) ? src.endedAt : endGuess(src.endedAt), noticeValue: Math.min(src.noticeValue || 0, MAX_NOTICE) });
-  const i = { perMonth: perMonth(c) };
+  const i = { perMonth: perMonth(c), perYear: perYear(c) };
   const pay = contractPayments(c), past = pay.filter(t => t.date <= TODAY);
   i.payments = pay; i.last = past[past.length - 1] || null;
   i.priceChanged = !!(i.last && Math.abs(i.last.amount) !== c.amount);
   i.nextPayment = pay.find(t => t.date > TODAY)?.date || (i.last ? addInterval(i.last.date, c.interval) : null);
+  for (let n = 2; i.nextPayment && i.nextPayment < TODAY; n++) i.nextPayment = addInterval(i.last.date, c.interval, n);   // „nächste“ liegt nie in der Vergangenheit
   // Letzter Tag, an dem die Frist noch bis zum Ende abläuft. Bei Monaten zählt auch der Weg über den Folgetag:
   // Ende 30.06., ein Monat Frist ergibt den 31.05., nicht den 30.05.
   const max = (a, b) => a > b ? a : b;
@@ -2635,7 +2638,7 @@ function contractInfo(src) {
     // Gibt es den Tag im Zielmonat nicht (31.01. plus 1 Monat), ist dessen letzter Tag schon das Ende.
     const renew = Math.max(1, c.renewMonths || 1), endAfter = m => { const e = addMonths(c.start, m); return e.slice(8) === c.start.slice(8) ? addDays(e, -1) : e; };
     let n = 0, end = endAfter(c.termMonths);
-    while (back(end) < TODAY && n < 600) end = endAfter(c.termMonths + ++n * renew);
+    while (back(end) < TODAY && n < 4000) end = endAfter(c.termMonths + ++n * renew);
     i.termEnd = end; i.deadline = back(end); i.nextEnd = endAfter(c.termMonths + (n + 1) * renew);
   } else if (c.noticeValue > 0) {
     i.anytime = true;
@@ -2702,7 +2705,7 @@ function updateContractPreview() {
   readContract();
   const i = contractInfo(Object.assign({}, ED, { amount: ED.amount || 0 }));
   const lines = contractBadDates(ED).map(([, l, v]) => `<span class="neg">${l}: „${esc(v)}“ ist kein gültiges Datum.</span>`);
-  if (ED.amount > 0) lines.push(`Kostet umgerechnet <b>${money(i.perMonth)}</b> im Monat, <b>${money(i.perMonth * 12)}</b> im Jahr.`);
+  if (ED.amount > 0) lines.push(`Kostet umgerechnet <b>${money(i.perMonth)}</b> im Monat, <b>${money(i.perYear)}</b> im Jahr.`);
   if (i.status === 'ended') lines.push(`Beendet am ${endText(ED)}.`);
   else if (i.status === 'cancelled') lines.push(`Gekündigt, läuft bis ${endText(ED)}.`);
   else if (i.deadline) lines.push(`Aktuelle Laufzeit endet am <b>${dDE(i.termEnd)}</b>. Kündigen bis spätestens <b>${dDE(i.deadline)}</b> (in ${i.daysLeft} Tagen).`);
@@ -3149,7 +3152,7 @@ function buildExport(o) {
     const head = ['Vertrag', 'Kategorie', 'Betrag', 'Rhythmus', 'Pro Monat', 'Pro Jahr', 'Beginn', 'Laufzeit bis', 'Kündigen bis', 'Kündigungsfrist', 'Gekündigt zum', 'Letzte Zahlung', 'Vertragsnummer', 'Notiz'];
     const rows = DB.contracts.map(c => {
       const i = contractInfo(c);
-      return [c.name, c.category, C(c.amount), INTERVALS[c.interval], C(i.perMonth), C(i.perMonth * 12), isoOk(c.start) ? D(c.start) : '', i.termEnd ? D(i.termEnd) : '', i.deadline ? D(i.deadline) : (i.anytime ? 'jederzeit' : ''), noticeText(c), c.endedAt ? (isoOk(c.endedAt) ? D(c.endedAt) : c.endedAt) : '', i.last ? D(i.last.date) : '', c.number, c.note];
+      return [c.name, c.category, C(c.amount), INTERVALS[c.interval], C(i.perMonth), C(i.perYear), isoOk(c.start) ? D(c.start) : '', i.termEnd ? D(i.termEnd) : '', i.deadline ? D(i.deadline) : (i.anytime ? 'jederzeit' : ''), noticeText(c), c.endedAt ? (isoOk(c.endedAt) ? D(c.endedAt) : c.endedAt) : '', i.last ? D(i.last.date) : '', c.number, c.note];
     });
     return { name: 'vertraege', head, rows };
   }
@@ -5028,7 +5031,7 @@ const Views = {};
 
 Views.uebersicht = () => {
   if (!DB.tx.length) return emptyState();
-  const ys = years(); if (!UI.year || !ys.includes(UI.year)) UI.year = ys[0];
+  const ys = years(); if (!UI.year || !ys.includes(UI.year)) UI.year = startYear(ys);
   const inc = Array(12).fill(0), out = Array(12).fill(0), sav = Array(12).fill(0), til = Array(12).fill(0), byCat = {};
   const act = activeNames(), ctx = wealthCtx();
   let xferN = 0;
@@ -5408,7 +5411,7 @@ Views.kategorien = () => {
   if (UI.catTab === 'manage') return `<h1>Kategorien</h1>${tabs}${manageCategories()}`;
   if (UI.catTab === 'tags') return `<h1>Kategorien</h1>${tabs}${manageTags()}`;
   if (!DB.tx.length) return `<h1>Kategorien</h1>${tabs}<div class="panel"><p class="muted">Noch keine Buchungen.</p></div>`;
-  const ys = years(); if (!UI.year || !ys.includes(UI.year)) UI.year = ys[0];
+  const ys = years(); if (!UI.year || !ys.includes(UI.year)) UI.year = startYear(ys);
   const groups = { in: {}, out: {} }, act = activeNames(), ctx = wealthCtx(), wealth = {};
   for (const t of DB.tx) {
     if (t.date.slice(0, 4) !== UI.year || !act.has(t.acct)) continue;
@@ -5583,7 +5586,7 @@ function sankeySVG(fd) {
 Views.geldfluss = () => {
   if (!DB.tx.length) return `<h1>Geldfluss</h1><div class="panel"><p class="muted">Noch keine Buchungen.</p></div>`;
   const ys = years();
-  if (!UI.flowP || !ys.includes(UI.flowP.slice(0, 4))) UI.flowP = ys[0];
+  if (!UI.flowP || !ys.includes(UI.flowP.slice(0, 4))) UI.flowP = startYear(ys);
   const p = UI.flowP, fd = flowData(p);
   const opts = ys.map(y => `<optgroup label="${y}"><option value="${y}" ${p === y ? 'selected' : ''}>Ganzes Jahr ${y}</option>${MONTHS.map((m, i) => { const v = `${y}-${String(i + 1).padStart(2, '0')}`; return `<option value="${v}" ${p === v ? 'selected' : ''}>${m} ${y}</option>`; }).join('')}</optgroup>`).join('');
   const sum = kind => fd.links.filter(l => l.kind === kind).reduce((x, l) => x + l.v, 0);
@@ -5928,7 +5931,7 @@ Views.depot = () => {
    Bargeldkonten (Kontoart „Bargeld“) mit laufendem Bestand nach jeder Buchung, dazu eine Schnellerfassung,
    die auch am Handy gut geht: Betrag, Art, Kategorie antippen, fertig. */
 const cashAccts = () => Object.values(DB.accounts).filter(a => a.type === 'Cash' && !a.inactive).sort((a, b) => a.name.localeCompare(b.name, 'de'));
-const cashBalance = name => DB.tx.reduce((s, t) => t.acct === name ? s + t.amount : s, (DB.accounts[name] || {}).opening || 0);
+const cashBalance = name => balance(name);   // nur bis heute, wie in der Kontenliste
 const ATM_RULE = 'Geldautomat|Bargeldauszahlung|Barauszahlung|Bargeldabhebung|Auszahlung GA\\b|\\bGAA\\b|Cash ?withdrawal';
 Views.kasse = () => {
   const list = cashAccts();
@@ -5940,7 +5943,7 @@ Views.kasse = () => {
   if (!list.some(a => a.name === K.acct)) K.acct = list[0].name;
   const a = DB.accounts[K.acct];
   const txs = DB.tx.filter(t => t.acct === a.name).sort((x, y) => x.date.localeCompare(y.date) || x.id - y.id);
-  let bal = a.opening || 0;
+  let bal = a.opening || 0; const now = cashBalance(a.name);
   const rows = txs.map(t => ({ t, bal: bal += t.amount }));
   const months = [...new Set(txs.map(t => t.date.slice(0, 7)).concat(TODAY.slice(0, 7)))].sort().reverse();
   const shown = K.month ? rows.filter(r => r.t.date.slice(0, 7) === K.month) : rows;
@@ -5959,7 +5962,7 @@ Views.kasse = () => {
         <button class="primary" id="ka-open-save">Als Anfangsbestand übernehmen</button></div>
       <p class="muted">Danach erfasst du jede Einnahme und Ausgabe, und das Kassenbuch zeigt den Bestand nach jeder Buchung.</p></div>`}
     <div class="kpis">
-      <div class="kpi"><div class="label">Bestand jetzt</div><div class="value num ${moneyCls(bal)}">${money(bal)}</div></div>
+      <div class="kpi"><div class="label">Bestand jetzt</div><div class="value num ${moneyCls(now)}">${money(now)}</div></div>
       <div class="kpi"><div class="label">${K.month ? 'Übertrag' : 'Anfangsbestand'}</div><div class="value num">${money(carry)}</div></div>
       <div class="kpi"><div class="label">Einnahmen${K.month ? ' im Monat' : ''}</div><div class="value num pos">${money(inc)}</div><div class="sub muted">inkl. Abhebungen</div></div>
       <div class="kpi"><div class="label">Ausgaben${K.month ? ' im Monat' : ''}</div><div class="value num neg">${money(out)}</div></div>
@@ -6072,7 +6075,7 @@ function saveCash(more) {
   UI.kasse = Object.assign(UI.kasse || {}, { acct: e.acct });
   $('#payeelist').innerHTML = '';
   save(); render();
-  msg += ` Bestand ${e.acct}: ${money(cashBalance(e.acct))}.`;
+  msg += ` Bestand ${e.acct}${e.date > TODAY ? ' heute' : ''}: ${money(cashBalance(e.acct))}.`;
   if (more) { Object.assign(ED, { amount: '', payee: '', memo: '', category: '' }); showDialog(); }
   else closeDialog();
   toast(msg, null, 6000);
@@ -6099,28 +6102,28 @@ Views.vertraege = () => {
   const list = DB.contracts.map(c => ({ c, i: contractInfo(c) }));
   const running = list.filter(x => x.i.status !== 'ended');
   const ended = list.filter(x => x.i.status === 'ended');
-  const month = running.reduce((s, x) => s + x.i.perMonth, 0);
+  const month = running.reduce((s, x) => s + x.i.perMonth, 0), yearSum = running.reduce((s, x) => s + x.i.perYear, 0);
   const alerts = running.filter(x => x.i.level).sort((a, b) => a.i.daysLeft - b.i.daysLeft);
   const sugg = suggestContracts(), scan = DB.contractScan || null;
   running.sort((a, b) => (a.i.deadline || '9999').localeCompare(b.i.deadline || '9999') || b.i.perMonth - a.i.perMonth);
   const byCat = {};
   for (const x of running) { const k = (x.c.category || 'Ohne Kategorie').split(':')[0]; byCat[k] = (byCat[k] || 0) + x.i.perMonth; }
   const cats = Object.entries(byCat).sort((a, b) => b[1] - a[1]);
-  const year = UI.coPer === 'year', per = x => year ? x * 12 : x;
+  const year = UI.coPer === 'year';
   const row = ({ c, i }) => { const off = i.status === 'ended', byDate = off && !c.expired; return `<tr class="${off ? 'ghost' : ''}">
       <td class="ghost-keep"><input type="checkbox" id="coexp-${slug(c.id)}" data-coexp="${esc(c.id)}" ${off ? 'checked' : ''} ${byDate ? 'disabled' : ''} aria-label="${esc(c.name)} ausgelaufen" title="${byDate ? `Beendet am ${endText(c)} (im Vertrag eingetragen)` : 'Ausgelaufen: wird ausgegraut und nicht mehr mitgerechnet'}"></td>
       <td>${c.category ? catIcon(c.category) + ' ' : ''}<b>${esc(c.name)}</b> <button class="icon ghost-keep" data-coedit="${esc(c.id)}" aria-label="Vertrag ${esc(c.name)} bearbeiten" title="Bearbeiten">✎</button>${c.category ? `<span class="sub">${esc(c.category)}</span>` : ''}${c.number ? `<span class="sub">Nr. ${esc(c.number)}</span>` : ''}${c.contact ? `<details class="sub contact"><summary>Kontakt</summary><div class="contact-text">${linkify(c.contact)}</div></details>` : ''}</td>
       <td class="r num">${money(c.amount)}<span class="sub">${INTERVALS[c.interval]}</span></td>
       <td>${c.expired ? '<span class="chip">ausgelaufen</span>' : deadlineChip(c, i)}${contractBadDates(c).map(([, l, v]) => `<span class="sub neg">${l} „${esc(v)}“ ist kein gültiges Datum</span>`).join('')}</td>
       <td>${i.last ? `<span class="num">${dDE(i.last.date)}</span>${i.priceChanged ? `<span class="chip warn" title="Vertrag: ${money(c.amount)}">jetzt ${money(-i.last.amount)}</span>` : ''}<span class="sub">${i.payments.length} Zahlungen${i.nextPayment && !off ? ' · nächste ≈ ' + dDE(i.nextPayment) : ''}</span>` : `<span class="muted">${c.match ? 'keine Zahlungen gefunden' : 'nicht verknüpft'}</span>`}</td>
-      <td class="r num per">${money(per(i.perMonth))}</td></tr>`; };
+      <td class="r num per">${money(year ? i.perYear : i.perMonth)}</td></tr>`; };
   const shown = running.concat(UI.coShowEnded === false ? [] : ended);
   const table = rows => `<div class="table-wrap"><table class="contracts"><thead><tr><th title="Ausgelaufen">Aus</th><th>Vertrag</th><th class="r">Betrag</th><th>Kündigung</th><th>Letzte Zahlung</th><th class="r">${year ? 'Pro Jahr' : 'Pro Monat'}</th></tr></thead><tbody>${rows.map(row).join('')}</tbody>
-    <tfoot><tr><td></td><td colspan="4"><b>Summe laufende Verträge</b></td><td class="r num per"><b>${money(per(month))}</b></td></tr></tfoot></table></div>`;
+    <tfoot><tr><td></td><td colspan="4"><b>Summe laufende Verträge</b></td><td class="r num per"><b>${money(year ? yearSum : month)}</b></td></tr></tfoot></table></div>`;
   return `<div class="row spread"><h1>Verträge &amp; Abos</h1><div class="row no-print"><button id="co-export" title="Alle Verträge als CSV für Excel">Als CSV exportieren</button><button data-print="1" title="Diese Seite drucken oder als PDF speichern">Drucken</button><button id="co-rescan" title="Alle Buchungen erneut nach regelmäßigen Zahlungen durchsuchen">⟳ Neu scannen</button><button class="primary" id="co-new">+ Neuer Vertrag</button></div></div>
     <div class="kpis">
       <div class="kpi"><div class="label">Fixkosten pro Monat</div><div class="value num">${money(month)}</div></div>
-      <div class="kpi"><div class="label">Pro Jahr</div><div class="value num">${money(month * 12)}</div></div>
+      <div class="kpi"><div class="label">Pro Jahr</div><div class="value num">${money(yearSum)}</div></div>
       <div class="kpi"><div class="label">Laufende Verträge</div><div class="value num">${running.length}</div></div>
       <div class="kpi"><div class="label">Fristen bald fällig</div><div class="value num ${alerts.length ? 'neg' : ''}">${alerts.length}</div></div>
     </div>
@@ -6583,7 +6586,7 @@ document.addEventListener('change', e => {
   else if (/^ex-(kind|year|acct|format|splits|inactive)$/.test(t.id)) {
     const k = t.id.slice(3);
     UI.exp[k] = t.type === 'checkbox' ? t.checked : t.value;
-    if (k === 'kind' && t.value === 'cats' && !UI.exp.year) UI.exp.year = years()[0] || '';
+    if (k === 'kind' && t.value === 'cats' && !UI.exp.year) UI.exp.year = startYear(years()) || '';
     render(); const el = $('#export'); if (el) el.scrollIntoView({ block: 'nearest' });
   }
   else if (t.dataset.sim) {
