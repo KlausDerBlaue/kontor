@@ -44,7 +44,6 @@ import sys
 import threading
 import time
 from datetime import datetime
-from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
@@ -205,7 +204,9 @@ def profile_by_login(user):
     u = str(user or '').strip().casefold()
     if not u:
         return None
-    return next((p for p in PROFILES.values() if p['id'] != MAIN and u in (p['id'], p['name'].casefold())), None)
+    # Der Name geht vor: Nach einem Umbenennen kann die alte Kennung so heißen wie ein anderes Profil
+    others = [p for p in PROFILES.values() if p['id'] != MAIN]
+    return next((p for p in others if p['name'].casefold() == u), None) or next((p for p in others if p['id'] == u), None)
 
 
 # ---------- Datenablage ----------
@@ -629,12 +630,9 @@ class Handler(BaseHTTPRequestHandler):
         """Angemeldet: Profil dieser Anfrage festlegen"""
         pid = self.scope
         if not pid:
-            try:
-                c = SimpleCookie()
-                c.load(self.headers.get('Cookie') or '')
-                pid = c['kontor_profile'].value if 'kontor_profile' in c else MAIN
-            except Exception:
-                pid = MAIN
+            # Nur das eigene Cookie lesen: SimpleCookie bricht an Cookies anderer Apps unter derselben Adresse ab, z. B. ui={"tab":1}
+            found = re.findall(r'(?:^|;)\s*kontor_profile=([^;]*)', self.headers.get('Cookie') or '')
+            pid = found[-1].strip() if found else MAIN
         self.pid = pid if pid in PROFILES else MAIN
         drop.use(drop_dir(self.pid), pdir(self.pid))
         return True
@@ -965,6 +963,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(403, {'error': 'Das bisherige Passwort stimmt nicht.'})
             if len(new) < 8:
                 return self.send_json(400, {'error': 'Das neue Passwort braucht mindestens 8 Zeichen.'})
+            if password_ok(new):   # Hauptpasswort: öffnete alle Profile. Den Grund nicht nennen, sonst kennt er es
+                return self.send_json(400, {'error': 'Dieses Passwort lässt sich nicht verwenden. Bitte ein anderes wählen.'})
             with LOCK:
                 p['hash'] = make_hash(new)
                 _AUTH_OK.clear()
