@@ -27,8 +27,8 @@ Start mit einer neuen Version (kontor-vor-<version>-<zeit>.json, die letzten 10 
 
 Profile (z. B. für die Konten der Eltern): DATA_DIR/profiles.json listet sie. Das Hauptprofil liegt wie bisher
 direkt in DATA_DIR, jedes weitere in DATA_DIR/profile/<id> mit eigenen Daten, Sicherungen, Auszügen, Belegen,
-FinTS-Zuständen und PIN-Tresor; im Eingangsordner hat es den Unterordner <id>. Die App wählt das Profil über das
-Cookie kontor_profile. Ein Profil kann ein eigenes Passwort haben: Anmeldung mit dem Profilnamen als Benutzername
+FinTS-Zuständen und PIN-Tresor; im Eingangsordner hat es den Unterordner <id>. Die App nennt das Profil
+bei jeder Anfrage (Header X-Kontor-Profile, bei Links ?profile=), sonst zählt das Cookie kontor_profile. Ein Profil kann ein eigenes Passwort haben: Anmeldung mit dem Profilnamen als Benutzername
 und diesem Passwort zeigt nur dieses Profil.
 """
 import base64
@@ -125,6 +125,7 @@ def log(msg):
 # ---------- Profile ----------
 MAIN = 'main'
 PROFILES = {}                 # id -> {'id', 'name', 'color', 'hash'}; das Hauptprofil nutzt auth.json
+RETIRED = set()               # Kennungen gelöschter Profile, werden nicht neu vergeben
 PROFILE_ID = re.compile(r'[a-z0-9][a-z0-9-]{0,29}')
 RESERVED = {MAIN, 'inbox', 'profile', 'profil', 'backups', 'fints'}
 COLORS = ['#2f9e8f', '#c2410c', '#7c3aed', '#2563eb', '#be185d', '#4d7c0f', '#b45309', '#0e7490']
@@ -132,10 +133,13 @@ COLORS = ['#2f9e8f', '#c2410c', '#7c3aed', '#2563eb', '#be185d', '#4d7c0f', '#b4
 
 def load_profiles():
     PROFILES.clear()
+    RETIRED.clear()
     PROFILES[MAIN] = {'id': MAIN, 'name': 'Ich', 'color': COLORS[0], 'hash': ''}
     try:
         with open(PROFILES_FILE, encoding='utf-8') as f:
-            lst = json.load(f).get('profiles', [])
+            j = json.load(f)
+        lst, old = j.get('profiles', []), j.get('retired')
+        RETIRED.update(x for x in (old if isinstance(old, list) else []) if isinstance(x, str) and PROFILE_ID.fullmatch(x))
     except FileNotFoundError:
         lst = []
     except Exception as e:
@@ -159,7 +163,7 @@ def save_profiles():
         lst.append(e)
     tmp = PROFILES_FILE + '.tmp'
     with open(tmp, 'w', encoding='utf-8') as f:
-        json.dump({'profiles': lst}, f, ensure_ascii=False, indent=1)
+        json.dump({'profiles': lst, **({'retired': sorted(RETIRED)} if RETIRED else {})}, f, ensure_ascii=False, indent=1)
     try:
         os.chmod(tmp, 0o600)
     except OSError:
@@ -179,8 +183,15 @@ def new_profile_id(name):
     t = re.sub(r'[^a-z0-9]+', '-', t).strip('-')[:24] or 'profil'
     if t in RESERVED:
         t = 'profil-' + t
+    # Nie eine Kennung zweimal: Browser haben von einem gelöschten Profil noch die Kopie und schickten sie dem neuen.
+    # Der Papierkorb nennt auch Profile, die vor dieser Liste gelöscht wurden.
+    try:
+        trash = os.listdir(os.path.join(DATA_DIR, 'papierkorb'))
+    except OSError:
+        trash = []
+    used = RETIRED | {m[1] for m in (re.fullmatch(r'profil-(.+)-\d{8}-\d{6}', n) for n in trash) if m}
     pid, i = t, 2
-    while pid in PROFILES or os.path.exists(pdir(pid)):
+    while pid in PROFILES or pid in used or os.path.exists(pdir(pid)):
         pid, i = f'{t}-{i}', i + 1
     return pid
 
@@ -636,8 +647,24 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 pid = MAIN
         self.pid = pid if pid in PROFILES else MAIN
+        # Das Cookie teilen sich alle Tabs. Nennt die App ihr Profil selbst, gilt das, aber nur im Rahmen dieser Anmeldung.
+        want = self.headers.get('X-Kontor-Profile') or (parse_qs(urlparse(self.path).query).get('profile') or [''])[0]
+        self.stale = bool(want) and (want not in PROFILES or bool(self.scope) and want != self.scope)
+        if want and not self.stale:
+            self.pid = want
         drop.use(drop_dir(self.pid), pdir(self.pid))
         return True
+
+    def wrong_profile(self):
+        """Der Tab zeigt ein gelöschtes Profil, oder die Anmeldung gilt nicht dafür: ablehnen, statt im Rückfallprofil zu arbeiten"""
+        if self.stale:
+            try:
+                self.read_body(min(self.body_length(), MAX_BODY))   # sonst sieht der Browser nur einen Verbindungsabbruch
+            except (OSError, ValueError):
+                pass
+            self.send_json(403, {'error': 'Dieser Tab zeigt ein Profil, das es nicht mehr gibt oder für das diese Anmeldung nicht gilt. '
+                                          'Bitte die Seite neu laden.', 'profile': self.pid})
+        return self.stale
 
     def slot(self):
         """Fach im PIN-Tresor: je nachdem, mit welchem Passwort angemeldet wurde"""
@@ -670,6 +697,9 @@ class Handler(BaseHTTPRequestHandler):
                                         'productId': bool(fints_session.PRODUCT_ID), 'auth': bool(AUTH['hash']),
                                         'vault': vault.available()})
         if not self.authorized():
+            return
+        # /api/profiles antwortet immer: Darüber findet die App das Profil, das für sie gilt
+        if path.startswith('/api/') and path != '/api/profiles' and self.wrong_profile():
             return
         if path == '/api/access':
             return self.send_json(200, {'ip': self.client_address[0], 'home': self.home(), 'mode': self.mode(),
@@ -753,7 +783,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_PUT(self):
         path = urlparse(self.path).path
-        if not self.host_ok() or not self.same_origin(False) or not self.authorized() or self.read_only(path):
+        if not self.host_ok() or not self.same_origin(False) or not self.authorized() or self.read_only(path) or self.wrong_profile():
             return
         if path == '/api/archive/upload':
             q = parse_qs(urlparse(self.path).query)
@@ -791,7 +821,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = urlparse(self.path).path
-        if not self.host_ok() or not self.same_origin(True) or not self.authorized() or self.read_only(path):
+        if not self.host_ok() or not self.same_origin(True) or not self.authorized() or self.read_only(path) or self.wrong_profile():
             return
         try:
             body = self.read_json()
@@ -951,6 +981,7 @@ class Handler(BaseHTTPRequestHandler):
                     os.makedirs(trash, exist_ok=True)
                     shutil.move(src, os.path.join(trash, f'profil-{pid}-{datetime.now():%Y%m%d-%H%M%S}'))
                 PROFILES.pop(pid)
+                RETIRED.add(pid)
                 save_profiles()
                 log(f'Profil „{p["name"]}“ gelöscht, Daten im Papierkorb')
                 return self.send_json(200, self.profiles_info())

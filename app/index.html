@@ -684,7 +684,7 @@ function securityForm() {
 async function saveAccess() {
   const mode = ($('input[name="sec-remote"]:checked') || {}).value, nets = $('#sec-nets').value.split(/[\n,;]+/).map(x => x.trim()).filter(Boolean);
   try {
-    const r = await fetch('api/access', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ remote: mode, nets }) });
+    const r = await pfetch('api/access', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ remote: mode, nets }) });
     const j = await r.json().catch(() => ({}));
     if (!r.ok) return toast(j.error || 'Speichern ging nicht (HTTP ' + r.status + ').', null, 9000);
     await Server.loadAccess(); showDialog();
@@ -696,7 +696,7 @@ async function savePassword() {
   if (nw.length < 8) return toast('Das neue Passwort braucht mindestens 8 Zeichen.');
   if (nw !== nw2) return toast('Die beiden neuen Passwörter stimmen nicht überein.');
   try {
-    const r = await fetch('api/password', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ old, new: nw }) });
+    const r = await pfetch('api/password', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ old, new: nw }) });
     const j = await r.json().catch(() => ({}));
     if (!r.ok) return toast(j.error || 'Ändern ging nicht (HTTP ' + r.status + ').', null, 9000);
     toast('Passwort gespeichert. Der Browser fragt gleich nach dem neuen Passwort.', null, 6000);
@@ -722,20 +722,23 @@ function accessBanner() {
    Ohne Server (Datei direkt geöffnet) läuft alles wie bisher nur im Browser.
    Konflikte: Jeder Stand hat eine Nummer (rev). Hat ein anderes Gerät inzwischen gespeichert, lehnt der Server ab. */
 /* ---------- Profile ----------
-   Mehrere getrennte Haushalte (z. B. die Konten der Eltern). Das Profil steht im Cookie kontor_profile, das der
-   Server bei jeder Anfrage liest; der Zwischenspeicher im Browser ist je Profil getrennt. Gewechselt wird per Neuladen,
-   damit kein Rest des vorigen Profils im Speicher bleibt. Wer sich mit dem Passwort eines Profils anmeldet,
+   Mehrere getrennte Haushalte (z. B. die Konten der Eltern). Jeder Tab merkt sich sein Profil (sessionStorage) und nennt es
+   dem Server bei jeder Anfrage (pfetch); das Cookie kontor_profile gilt für neue Tabs. Der Zwischenspeicher im Browser ist
+   je Profil getrennt. Gewechselt wird per Neuladen, damit kein Rest des vorigen Profils im Speicher bleibt. Wer sich mit dem Passwort eines Profils anmeldet,
    bekommt vom Server immer nur dieses Profil. */
+const tabProfile = () => { try { return /^[a-z0-9-]+$/.exec(sessionStorage.getItem('kontor-profil') || ''); } catch (e) { return null; } };
 const Profile = {
-  id: (document.cookie.match(/(?:^|;\s*)kontor_profile=([a-z0-9-]+)/) || [])[1] || 'main',
+  id: (tabProfile() || [])[0] || (document.cookie.match(/(?:^|;\s*)kontor_profile=([a-z0-9-]+)/) || [])[1] || 'main',
   list: [], scoped: false, drop: '', auth: false, loaded: false,
-  set(id) { document.cookie = `kontor_profile=${id}; path=${location.pathname.replace(/[^/]*$/, '') || '/'}; max-age=31536000; SameSite=Strict`; },
+  keep(id) { try { sessionStorage.setItem('kontor-profil', id); } catch (e) { } },
+  set(id) { this.keep(id); document.cookie = `kontor_profile=${id}; path=${location.pathname.replace(/[^/]*$/, '') || '/'}; max-age=31536000; SameSite=Strict`; },
   cur() { return this.list.find(p => p.id === this.id) || { id: this.id, name: this.id === 'main' ? 'Ich' : this.id, color: '' }; },
   take(j) { this.list = j.profiles || []; this.scoped = !!j.scoped; this.drop = j.drop || ''; this.auth = !!j.auth; this.loaded = true; },
-  /* true, wenn der Server ein anderes Profil vorgibt als das Cookie (gelöscht oder Anmeldung nur für ein Profil) */
+  /* true, wenn der Server ein anderes Profil vorgibt als dieser Tab (gelöscht oder Anmeldung nur für ein Profil) */
   async load() {
+    this.keep(this.id);
     try {
-      const r = await fetch('api/profiles', { cache: 'no-store' }); if (!r.ok) return false;
+      const r = await pfetch('api/profiles', { cache: 'no-store' }); if (!r.ok) return false;
       const j = await r.json(); this.take(j);
       if (j.current && j.current !== this.id) { this.id = j.current; this.set(j.current); return true; }
     } catch (e) { }
@@ -760,12 +763,13 @@ const Profile = {
     this.set(id); location.reload();
   },
   async api(body) {
-    const r = await fetch('api/profiles', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    const r = await pfetch('api/profiles', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
     const j = await r.json().catch(() => ({}));
     if (!r.ok) throw new Error(j.error || 'HTTP ' + r.status);
     this.take(j); this.apply(); return j;
   }
 };
+const pfetch = (url, o = {}) => fetch(url, { ...o, headers: { ...o.headers, 'X-Kontor-Profile': Profile.id } });
 const PROFILE_COLORS = ['#c2410c', '#7c3aed', '#2563eb', '#be185d', '#4d7c0f', '#b45309', '#0e7490', '#2f9e8f'];
 function profilesForm() {
   const e = ED, P = Profile, nextColor = PROFILE_COLORS[(P.list.length - 1 + PROFILE_COLORS.length) % PROFILE_COLORS.length];
@@ -830,7 +834,11 @@ async function profileClick(t, a) {
     }
     if (a === 'ppwdel') { await Profile.api({ action: 'password', id, password: '' }); ED.pw = null; showDialog(); return toast(`„${p.name}“ hat kein eigenes Passwort mehr.`); }
     if (a === 'pdel') { ED.del = id; ED.pw = null; return showDialog(); }
-    if (a === 'pdel-yes') { await Profile.api({ action: 'delete', id }); ED.del = null; showDialog(); return toast(`Profil „${p.name}“ gelöscht. Die Daten liegen im Papierkorb-Ordner des Servers.`, null, 8000); }
+    if (a === 'pdel-yes') {
+      await Profile.api({ action: 'delete', id }); ED.del = null;
+      try { for (const k of ['finanzmanager-v1:', 'kontor-stand:', 'kontor-offen:']) localStorage.removeItem(k + id); } catch (e) { }
+      showDialog(); return toast(`Profil „${p.name}“ gelöscht. Die Daten liegen im Papierkorb-Ordner des Servers.`, null, 8000);
+    }
   } catch (err) { toast(err.message, null, 8000); }
 }
 
@@ -839,12 +847,12 @@ async function profileClick(t, a) {
    Die App erfährt nur, für welche Zugänge eine PIN hinterlegt ist, nie die PIN selbst. */
 const Vault = {
   info: null,
-  async load() { try { const r = await fetch('api/vault', { cache: 'no-store' }); this.info = r.ok ? await r.json() : null; } catch (e) { this.info = null; } },
+  async load() { try { const r = await pfetch('api/vault', { cache: 'no-store' }); this.info = r.ok ? await r.json() : null; } catch (e) { this.info = null; } },
   ident(i) { return { blz: (i.blz || '').trim(), login: (i.online.login || '').trim(), customer: (i.online.customer || '').trim() }; },
   has(i) { const k = this.ident(i); return !!(this.info && (this.info.items || []).some(x => x.blz === k.blz && x.login === k.login && x.customer === k.customer)); },
   usable() { return !!(this.info && this.info.usable); },
   async forget(i) {
-    await fetch('api/vault/delete', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(this.ident(i)) });
+    await pfetch('api/vault/delete', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(this.ident(i)) });
     await this.load();
   }
 };
@@ -866,11 +874,11 @@ const Server = {
     if (await Profile.load()) { DB = ensureModel(Store.load()); start({ rev: -1, saved: null }); }
     Profile.apply();
     let j;
-    try { const r = await fetch('api/data', { cache: 'no-store' }); if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || 'HTTP ' + r.status); j = await r.json(); }
+    try { const r = await pfetch('api/data', { cache: 'no-store' }); if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || 'HTTP ' + r.status); j = await r.json(); }
     catch (e) { await this.loadAccess(); return this.offline('Der Server ist erreichbar, aber die Daten ließen sich nicht laden: ' + e.message); }
     await this.loadAccess();
     this.ok = true; this.loading = false; this.rev = j.rev; this.saved = j.saved;   // ab hier ohne Pause bis zum geladenen Stand
-    fetch('api/backups', { cache: 'no-store' }).then(r => r.ok ? r.json() : null).then(b => { this.backups = b; if (b && location.hash === '#konten') render(); }).catch(() => { });
+    pfetch('api/backups', { cache: 'no-store' }).then(r => r.ok ? r.json() : null).then(b => { this.backups = b; if (b && location.hash === '#konten') render(); }).catch(() => { });
     // Liegen im Browser noch Änderungen, die der Server nicht bekommen hat (Server weg, Tab zu früh geschlossen, neuerer Stand)?
     // Oder ist die Kopie hier neuer als der Server, weil dort eine ältere Sicherung zurückgespielt wurde?
     let open = j.data ? Store.unsaved() || Store.newer(j) : null;
@@ -910,7 +918,7 @@ const Server = {
   },
   /* Zugriffsregeln: kommt die Anfrage von außerhalb des Heimnetzes (z. B. VPN), kann der Server „nur lesen“ verlangen */
   async loadAccess() {
-    try { const r = await fetch('api/access', { cache: 'no-store' }); this.access = r.ok ? await r.json() : null; } catch (e) { this.access = null; }
+    try { const r = await pfetch('api/access', { cache: 'no-store' }); this.access = r.ok ? await r.json() : null; } catch (e) { this.access = null; }
   },
   readOnly() { return !!(this.access && this.access.mode === 'read'); },
   queue(d) {
@@ -923,7 +931,7 @@ const Server = {
     if (this.busy) { this.again = true; return; }
     this.busy = true; const d = this.pending; this.pending = null;
     try {
-      const r = await fetch('api/data', { method: 'PUT', headers: { 'Content-Type': 'application/json', 'If-Match': String(this.rev) }, body: JSON.stringify(d) });
+      const r = await pfetch('api/data', { method: 'PUT', headers: { 'Content-Type': 'application/json', 'If-Match': String(this.rev) }, body: JSON.stringify(d) });
       if (r.status === 409) {
         this.conflict = true; updateFoot();
         toast('Auf dem Server liegt ein neuerer Stand, vermutlich von einem anderen Gerät. Deine letzte Änderung ist nur in diesem Browser. Nach dem Neuladen wählst du, welcher Stand gilt.', { label: 'Neu laden', run: () => location.reload() }, 60000);
@@ -4362,7 +4370,7 @@ async function commitTR(stArg, opts = {}) {
 const Fints = {
   timer: null,
   async call(path, body) {
-    const r = await fetch('api/fints/' + path, body === undefined ? { cache: 'no-store' } : { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    const r = await pfetch('api/fints/' + path, body === undefined ? { cache: 'no-store' } : { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
     const j = await r.json().catch(() => ({}));
     if (!r.ok) throw new Error(j.error || 'HTTP ' + r.status);
     return j;
@@ -4683,11 +4691,11 @@ function syncSumForm() {
 const Drop = {
   state: null, busy: false, last: null, log: [],
   async api(path, body) {
-    const r = await fetch('api/' + path, body === undefined ? { cache: 'no-store' } : { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    const r = await pfetch('api/' + path, body === undefined ? { cache: 'no-store' } : { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
     const j = await r.json().catch(() => ({})); if (!r.ok) throw new Error(j.error || 'HTTP ' + r.status); return j;
   },
   async bytes(box, name) {
-    const r = await fetch(`api/drop/file?box=${box}&name=${encodeURIComponent(name)}`, { cache: 'no-store' });
+    const r = await pfetch(`api/drop/file?box=${box}&name=${encodeURIComponent(name)}`, { cache: 'no-store' });
     if (!r.ok) throw new Error('Datei nicht lesbar (HTTP ' + r.status + ')');
     return new Uint8Array(await r.arrayBuffer());
   },
@@ -4796,7 +4804,7 @@ function dropPanel() {
       <button id="drop-run" ${Drop.busy ? 'disabled' : ''}>${Drop.busy ? '<span class="spin" aria-hidden="true"></span> Prüfe …' : 'Jetzt prüfen'}</button></div></div>
     <p class="muted">Lege heruntergeladene Kontoauszüge (PDF) und Umsätze (CSV) in den Ordner <code>${esc(s.dir)}</code>. Solange die App offen ist, werden sie jede Minute verarbeitet. Was nicht sicher zugeordnet werden kann, landet hier.</p>
     ${s.inbox.length ? `<div class="table-wrap"><table><thead><tr><th>Datei</th><th>Grund</th><th></th></tr></thead><tbody>
-      ${s.inbox.map((r, i) => `<tr><td><span class="chip">${r.kind === 'csv' ? 'CSV' : r.kind === 'pdf' ? 'PDF' : '?'}</span> <a href="api/drop/file?box=inbox&name=${encodeURIComponent(r.name)}" target="_blank" rel="noopener">${esc(r.name)}</a><span class="sub">${new Date(r.mtime).toLocaleString('de-DE', { dateStyle: 'short', timeStyle: 'short' })}</span></td>
+      ${s.inbox.map((r, i) => `<tr><td><span class="chip">${r.kind === 'csv' ? 'CSV' : r.kind === 'pdf' ? 'PDF' : '?'}</span> <a href="api/drop/file?box=inbox&name=${encodeURIComponent(r.name)}&profile=${Profile.id}" target="_blank" rel="noopener">${esc(r.name)}</a><span class="sub">${new Date(r.mtime).toLocaleString('de-DE', { dateStyle: 'short', timeStyle: 'short' })}</span></td>
         <td class="muted">${esc(r.reason || '')}</td>
         <td class="r"><div class="row nowrap" style="justify-content:flex-end">
           ${r.kind === 'csv' ? `<button class="primary" data-inimport="${i}">Importieren …</button>` : r.kind === 'pdf' ? `${sel('in-acct-' + i, guess(r))}<button class="primary" data-instore="${i}">Ablegen</button><button data-inrcpt="${i}" title="Kein Kontoauszug, sondern ein Beleg zu einer Buchung">Als Beleg …</button>` : ''}
@@ -4837,7 +4845,7 @@ async function attachReceipt(txId, file) {
   let srv = null;
   try {
     if (Server.ok) {
-      const r = await fetch(`api/archive/upload?kind=beleg&acct=${encodeURIComponent(t.acct)}&year=${t.date.slice(0, 4)}&name=${encodeURIComponent(file.name)}`, { method: 'PUT', body: file });
+      const r = await pfetch(`api/archive/upload?kind=beleg&acct=${encodeURIComponent(t.acct)}&year=${t.date.slice(0, 4)}&name=${encodeURIComponent(file.name)}`, { method: 'PUT', body: file });
       const j = await r.json(); if (!r.ok) throw new Error(j.error || 'HTTP ' + r.status); srv = j.path;
     } else await Files.put(id, file);
   } catch (e) { toast('Der Beleg konnte nicht gespeichert werden: ' + e.message); return null; }
@@ -4858,7 +4866,7 @@ async function openReceipt(txId, fid, download) {
   const t = DB.tx.find(x => x.id === txId), f = t && (t.files || []).find(x => x.id === fid); if (!f) return;
   if (f.srv) {
     if (!Server.ok) return toast('Der Beleg liegt auf deinem Server. Öffne die App über den Server.');
-    const url = `api/archive/file?kind=beleg&path=${encodeURIComponent(f.srv)}${download ? '&dl=1' : ''}`;
+    const url = `api/archive/file?kind=beleg&profile=${Profile.id}&path=${encodeURIComponent(f.srv)}${download ? '&dl=1' : ''}`;
     return download ? (location.href = url) : window.open(url, '_blank');
   }
   const blob = await Files.get(fid);
@@ -4967,7 +4975,7 @@ async function addStatement(acct, file, source) {
   let srv = null;
   try {
     if (Server.ok) {   // mit Server: Datei liegt dort im Archiv, nicht im Browser
-      const r = await fetch(`api/archive/upload?acct=${encodeURIComponent(acct)}&name=${encodeURIComponent(file.name)}`, { method: 'PUT', body: file });
+      const r = await pfetch(`api/archive/upload?acct=${encodeURIComponent(acct)}&name=${encodeURIComponent(file.name)}`, { method: 'PUT', body: file });
       const j = await r.json(); if (!r.ok) throw new Error(j.error || 'HTTP ' + r.status); srv = j.path;
     } else await Files.put(id, file);
   } catch (e) { toast('Die Datei konnte nicht gespeichert werden: ' + e.message); return null; }
@@ -4985,7 +4993,7 @@ async function openStatement(id, download) {
   const s = DB.statements.find(x => x.id === id);
   if (s && s.srv) {
     if (!Server.ok) return toast('Der Auszug liegt auf deinem Server. Öffne die App über den Server.');
-    const url = `api/archive/file?path=${encodeURIComponent(s.srv)}${download ? '&dl=1' : ''}`;
+    const url = `api/archive/file?profile=${Profile.id}&path=${encodeURIComponent(s.srv)}${download ? '&dl=1' : ''}`;
     return download ? (location.href = url) : window.open(url, '_blank');
   }
   const blob = await Files.get(id);
@@ -5804,7 +5812,7 @@ async function refreshQuotes(silent) {
   if (!isins.length) return;
   UI.quoting = true; render();
   try {
-    const r = await fetch('api/quotes', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ isins }) });
+    const r = await pfetch('api/quotes', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ isins }) });
     if (!r.ok) throw new Error('HTTP ' + r.status);
     const { quotes } = await r.json(), now = new Date().toISOString(), bad = [];
     DB.securities = DB.securities || {};
@@ -6987,7 +6995,7 @@ document.addEventListener('click', e => {
   if (t.dataset.stmtdelno) return render();
   if (t.dataset.stmtdelyes) {
     const id = t.dataset.stmtdelyes, s0 = DB.statements.find(x => x.id === id);
-    if (s0 && s0.srv) fetch('api/archive/delete', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ path: s0.srv }) }).catch(() => { });
+    if (s0 && s0.srv) pfetch('api/archive/delete', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ path: s0.srv }) }).catch(() => { });
     else Files.del(id).catch(() => { });
     DB.statements = DB.statements.filter(x => x.id !== id); save(); render(); return toast('Auszug gelöscht.');
   }
