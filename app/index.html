@@ -1737,12 +1737,43 @@ function showDialog() {
     $('#payeelist').innerHTML = p.map(x => `<option value="${esc(x)}">`).join('');
   }
   if (TOAST_EL.parentNode === d) document.body.appendChild(TOAST_EL);   // sonst löscht das Neuzeichnen die Meldung
+  // Wird derselbe Dialog nur neu gezeichnet, bleibt der Fokus im Feld, in dem er war
+  const act = d.open && SHOWN === ED && d.contains(document.activeElement) ? document.activeElement : null;
+  // Der Kalenderknopf hat keine eigene id, er gehört zum Datumsfeld davor
+  const cal = act && !act.id && act.classList.contains('cal') && act.previousElementSibling, owner = cal || act;
+  const keep = owner && owner.id ? { id: owner.id, cal: !!cal, from: selOf(act, 'selectionStart'), to: selOf(act, 'selectionEnd') } : null;
+  // Nur beim verzögerten Neuzeichnen: Knöpfe ohne id wiederfinden und im Feld mit Fokus stehen lassen, was dort inzwischen getippt wurde
+  const later = REDRAWING && act, btn = later && !keep && act.tagName === 'BUTTON' ? (act.dataset.ed ? `[data-ed="${act.dataset.ed}"]${act.dataset.i != null ? `[data-i="${act.dataset.i}"]` : ''}` : act.type === 'submit' ? 'button[type=submit]' : '') : '';
+  const raw = later && keep && !cal && act.tagName === 'INPUT' && act.type === 'text' ? NATIVE_VALUE.get.call(act) : null;
+  SHOWN = ED;
   d.innerHTML = ED.mode === 'tx' ? txForm() : ED.mode === 'rule' ? ruleForm() : ED.mode === 'contract' ? contractForm() : ED.mode === 'loan' ? loanForm() : ED.mode === 'inst' ? instForm() : ED.mode === 'fints' ? fintsForm() : ED.mode === 'prefs' ? prefsForm() : ED.mode === 'group' ? groupForm() : ED.mode === 'profiles' ? profilesForm() : ED.mode === 'cash' ? cashForm() : ED.mode === 'syncsum' ? syncSumForm() : ED.mode === 'conflict' ? conflictForm() : acctForm();
   enhanceDates(d);
   if (!d.open) d.showModal();
   placeToast();
-  const first = d.querySelector('[autofocus]'); if (first) first.focus();
+  const same = keep && document.getElementById(keep.id), again = same && d.contains(same) ? (keep.cal ? same.nextElementSibling : same) : null, first = again || (btn && d.querySelector(btn)) || d.querySelector('[autofocus]');
+  if (again && raw != null && again.tagName === 'INPUT') NATIVE_VALUE.set.call(again, raw);
+  if (first) first.focus();
+  if (again && keep.from != null) try { again.setSelectionRange(keep.from, keep.to); } catch (e) { }
   updateRest(); updateRulePreview(); updateContractPreview(); updateLoanPreview(); markLoanMissing();
+}
+let SHOWN = null;   // der Zustand, mit dem der Dialog zuletzt gezeichnet wurde
+const selOf = (el, k) => { try { return el[k]; } catch (e) { return null; } };   // Datumsfelder kennen keine Auswahl
+/* Neuzeichnen nach einer Eingabe: erst wenn der Fokus im nächsten Feld angekommen und ein laufender Klick beendet ist.
+   Sonst gäbe es das angeklickte Feld oder den Knopf nicht mehr, und die Eingabe landete im ersten Feld. */
+let PTR_DOWN = false, WAITING = null, REDRAWING = false;
+const ptrUp = () => { PTR_DOWN = false; if (WAITING) { const w = WAITING; WAITING = null; setTimeout(w, 0); } };
+document.addEventListener('pointerdown', () => { PTR_DOWN = true; }, true);
+for (const ev of ['pointerup', 'pointercancel', 'contextmenu']) document.addEventListener(ev, ptrUp, true);   // das Kontextmenü kann das Loslassen verschlucken
+window.addEventListener('blur', ptrUp);
+function redrawSoon(read) {
+  const ed = ED;
+  const run = () => {
+    if (ED !== ed || !$('#dlg').open) return;
+    if (PTR_DOWN) { WAITING = run; return; }
+    if ($('#dlg > input[type="date"]')) return setTimeout(run, 300);   // der Kalender ist offen: Neuzeichnen nähme ihn weg
+    read(); REDRAWING = true; try { showDialog(); } finally { REDRAWING = false; }
+  };
+  setTimeout(run, 0);
 }
 function closeDialog() { Fints.stop(); SYNC = null; const d = $('#dlg'); if (d.open) d.close(); ED = null; }
 
@@ -6674,7 +6705,8 @@ function dialogChange(t) {
   if (ED.mode === 'cash') { if (t.name === 'ca-kind' || t.id === 'ca-acct') { readCash(); showDialog(); } return; }
   if (ED.mode === 'acct') {
     if (t.id === 'ac-inst' && t.value === '__new') { readAcct(); openInst(null, { back: Object.assign({}, ED) }); }
-    else if (t.id === 'ac-type' || t.id === 'pe-kind' || t.id === 'pe-date' || t.id === 'pe-contract' || /^(rt|pf|fc)-/.test(t.id)) { readAcct(); showDialog(); }
+    else if (t.id === 'ac-type' || t.id === 'pe-kind') { readAcct(); showDialog(); }
+    else if (t.id === 'pe-date' || t.id === 'pe-contract' || /^(rt|pf|fc)-/.test(t.id)) redrawSoon(readAcct);
     return;
   }
   if (ED.mode === 'group') return;
