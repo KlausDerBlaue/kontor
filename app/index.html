@@ -1376,14 +1376,20 @@ const QIF = {
     try { return new TextDecoder('utf-8', { fatal: true }).decode(buf); }
     catch (e) { return new TextDecoder('windows-1252').decode(buf); }
   },
-  amount(s) {
+  /* Zahl in deutscher oder englischer Schreibweise auf den Dezimalpunkt bringen */
+  plain(s) {
+    const lc = s.lastIndexOf(','), ld = s.lastIndexOf('.');
+    if (lc < 0 && /^[-+]?[1-9]\d{0,2}(\.\d{3})+$/.test(s)) return s.replace(/\./g, ''); // „200.000“ = 200 000 (deutsche Tausenderpunkte), „0.500“ nicht
+    return lc > ld ? s.replace(/\./g, '').replace(',', '.') : s.replace(/,/g, '');
+  },
+  /* typed: von Hand eingetippt. Dann gilt „12,50+3,20“ als nicht lesbar, statt still nur die 12,50 zu nehmen. */
+  amount(s, typed) {
     s = String(s ?? '').trim().replace(/[\s€]/g, '');
     if (!s) return 0;
     // Minus hinten, wie in manchen Bankexporten: „12,50-“. Nicht bei „12,-“ (glatte zwölf Euro).
     const tail = /^[+]?[\d.,]*\d-$/.test(s); if (tail) s = s.slice(0, -1);
-    const lc = s.lastIndexOf(','), ld = s.lastIndexOf('.');
-    if (lc < 0 && /^[-+]?[1-9]\d{0,2}(\.\d{3})+$/.test(s)) s = s.replace(/\./g, ''); // „200.000“ = 200 000 (deutsche Tausenderpunkte), „0.500“ nicht
-    else s = lc > ld ? s.replace(/\./g, '').replace(',', '.') : s.replace(/,/g, '');
+    s = QIF.plain(s);
+    if (typed && !/^[-+]?(\d+\.?\d*|\.\d+)[-–—]*(EUR|Euro)?[-–—]*$/i.test(s)) throw new Error('Betrag nicht lesbar: ' + s);
     const c = +(parseFloat(s) * 100).toFixed(6), v = Math.sign(c) * Math.round(Math.abs(c));   // 1,005 € wird 1,01 €, -1,115 € wird -1,12 €
     if (!isFinite(v)) throw new Error('Betrag nicht lesbar: ' + s);
     return tail ? -v : v;
@@ -1843,22 +1849,22 @@ function readTx() {
   const e = ED, v = id => { const el = $('#' + id); return el ? el.value : undefined; };
   const k = $('input[name="ed-kind"]:checked'); if (k) e.kind = k.value;
   e.acct = v('ed-acct') ?? e.acct; e.date = v('ed-date') ?? e.date; e.memo = (v('ed-memo') ?? e.memo).trim();
-  try { e.amount = Math.abs(QIF.amount(v('ed-amount') || '0')); } catch (err) { e.amount = NaN; }
+  try { e.amount = Math.abs(QIF.amount(v('ed-amount') || '0', true)); } catch (err) { e.amount = NaN; }
   if (v('ed-payee') !== undefined) e.payee = v('ed-payee').trim();
   if (v('ed-cat') !== undefined) e.category = v('ed-cat').trim();
   if (v('ed-other') !== undefined) e.other = v('ed-other');
   e.tags = parseTags(v('ed-tags'));
   e.splits = e.splits.map((s, i) => {
     const c = v('sp-cat-' + i); if (c === undefined) return s;
-    let a; try { a = QIF.amount(v('sp-amt-' + i) || '0'); } catch (err) { a = NaN; }   // mit Vorzeichen: Abzug, Gutschrift
+    let a; try { a = QIF.amount(v('sp-amt-' + i) || '0', true); } catch (err) { a = NaN; }   // mit Vorzeichen: Abzug, Gutschrift
     return { category: c.trim(), memo: v('sp-memo-' + i).trim(), amount: a };
   });
 }
 function updateRest() {
   const el = $('#ed-rest'); if (!el || !ED) return;
   let total = 0, sum = 0;
-  try { total = Math.abs(QIF.amount($('#ed-amount').value || '0')); } catch (e) { }
-  $$('.sp-amt').forEach(i => { try { sum += QIF.amount(i.value || '0'); } catch (e) { } });
+  try { total = Math.abs(QIF.amount($('#ed-amount').value || '0', true)); } catch (e) { }
+  $$('.sp-amt').forEach(i => { try { sum += QIF.amount(i.value || '0', true); } catch (e) { } });
   const rest = sum === -total && sum ? 0 : total - sum;   // wie saveTx: Teile mit Vorzeichen der Bank gelten auch
   el.textContent = rest === 0 ? 'Aufteilung stimmt' : (rest > 0 ? 'Noch zu verteilen: ' : 'Zu viel verteilt: ') + money(Math.abs(rest));
   el.className = 'num ' + (rest === 0 ? 'pos' : 'neg');
@@ -1868,7 +1874,7 @@ function saveTx() {
   const e = ED, tr = isTransferKind(e.kind);
   if (!e.acct || !DB.accounts[e.acct]) return toast('Bitte ein Konto wählen.');
   if (!/^\d{4}-\d{2}-\d{2}$/.test(e.date)) return toast('Bitte ein gültiges Datum eingeben.');
-  if (!(e.amount > 0) && !(e.amount === 0 && !tr && e.splitOn)) return toast('Bitte einen Betrag größer als 0 eingeben.');
+  if (!(e.amount > 0) && !(e.amount === 0 && !tr && e.splitOn)) return toast(Number.isNaN(e.amount) ? 'Betrag nicht lesbar.' : 'Bitte einen Betrag größer als 0 eingeben.');
   if (tr && !e.other) return toast('Bitte das Gegenkonto wählen.');
   if (!tr && e.splitOn) {
     if (e.splits.some(s => !Number.isFinite(s.amount) || !s.amount)) return toast('Jeder Teil der Aufteilung braucht einen Betrag.');
@@ -2104,11 +2110,11 @@ function readAcct() {
   });
   if (v('pe-date') !== undefined) {
     e.pension.date = v('pe-date'); e.pension.kind = v('pe-kind');
-    try { e.pension.amount = Math.abs(QIF.amount(v('pe-amount') || '0')); } catch (err) { e.pension.amount = NaN; }
+    try { e.pension.amount = Math.abs(QIF.amount(v('pe-amount') || '0', true)); } catch (err) { e.pension.amount = NaN; }
     if (v('pe-contract') !== undefined) e.pension.contract = v('pe-contract').trim();
     const dn = x => { let t = String(x || '').replace('%', '').trim(); if (t.includes(',')) t = t.replace(/\./g, '').replace(',', '.'); return t === '' ? '' : +t; };
     if (v('fc-g0') !== undefined) e.pension.growth = [0, 1, 2].map(i => dn(v('fc-g' + i)));
-    if (v('fc-contrib') !== undefined) { const c = v('fc-contrib').trim(); try { e.pension.contrib = c ? Math.abs(QIF.amount(c)) : ''; } catch (err) { e.pension.contrib = NaN; } }
+    if (v('fc-contrib') !== undefined) { const c = v('fc-contrib').trim(); try { e.pension.contrib = c ? Math.abs(QIF.amount(c, true)) : ''; } catch (err) { e.pension.contrib = NaN; } }
     if (v('fc-factor') !== undefined) e.pension.factor = dn(v('fc-factor'));
     const dec = x => { let t = String(x || '').trim(); if (t.includes(',')) t = t.replace(/\./g, '').replace(',', '.'); return t === '' ? '' : +t; };
     e.pension.funds = e.pension.funds.map((f, i) => v('pf-name-' + i) === undefined ? f : {
@@ -2144,7 +2150,7 @@ function saveAcct() {
   }
   if (name !== e.orig && DB.accounts[name]) return toast('Ein Konto mit diesem Namen gibt es schon.');
   if (!e.orig) {
-    let opening = 0; try { opening = QIF.amount(e.openRaw || '0'); } catch (err) { return toast('Anfangssaldo nicht lesbar.'); }
+    let opening = 0; try { opening = QIF.amount(e.openRaw || '0', true); } catch (err) { return toast('Anfangssaldo nicht lesbar.'); }
     DB.accounts[name] = { name, type, institute: inst, opening, desc: '', iban: '', number: '', inactive: false };
   } else {
     if (name !== e.orig) renameAccount(e.orig, name);
@@ -2522,7 +2528,7 @@ function ruleForm() {
 function readRule() {
   const e = ED, v = id => $('#' + id).value;
   e.field = v('ru-field'); e.op = v('ru-op'); e.value = v('ru-value').trim(); e.acct = v('ru-acct'); e.sign = v('ru-sign');
-  const num = s => { s = s.trim(); if (!s) return null; try { return Math.abs(QIF.amount(s)); } catch (err) { return NaN; } };
+  const num = s => { s = s.trim(); if (!s) return null; try { return Math.abs(QIF.amount(s, true)); } catch (err) { return NaN; } };
   e.min = num(v('ru-min')); e.max = num(v('ru-max'));
   e.transfer = v('ru-xfer'); e.category = e.transfer ? '' : v('ru-cat').trim(); e.tags = parseTags(v('ru-tags')); e.rename = v('ru-rename').trim(); e.active = $('#ru-active').checked;
 }
@@ -2692,7 +2698,7 @@ function contractForm() {
 function readContract() {
   const e = ED, v = id => $('#' + id).value;
   e.name = v('co-name').trim(); e.category = v('co-cat').trim(); e.interval = v('co-interval'); e.match = v('co-match').trim(); e.acct = v('co-acct');
-  try { e.amount = Math.abs(QIF.amount(v('co-amount') || '0')); } catch (err) { e.amount = NaN; }
+  try { e.amount = Math.abs(QIF.amount(v('co-amount') || '0', true)); } catch (err) { e.amount = NaN; }
   e.start = v('co-start'); e.termMonths = +v('co-term'); e.renewMonths = +v('co-renew');
   e.noticeValue = Math.max(0, +v('co-notice') || 0); e.noticeUnit = v('co-noticeunit'); e.remind = Math.max(0, +v('co-remind') || 0);
   e.endedAt = v('co-ended'); e.number = v('co-number').trim(); e.note = v('co-note').trim(); e.contact = v('co-contact').trim();
@@ -2716,7 +2722,7 @@ function saveContract() {
   readContract();
   const e = ED;
   if (!e.name) return toast('Bitte einen Namen eingeben.');
-  if (!(e.amount > 0)) return toast('Bitte einen Betrag größer als 0 eingeben.');
+  if (!(e.amount > 0)) return toast(Number.isNaN(e.amount) ? 'Betrag nicht lesbar.' : 'Bitte einen Betrag größer als 0 eingeben.');
   const wrong = contractBadDates(e)[0];
   if (wrong) { const el = $('#' + wrong[0]); if (el) { el.setAttribute('aria-invalid', 'true'); el.focus(); } return toast(`${wrong[1]}: „${wrong[2]}“ ist kein gültiges Datum. Beispiel: 1.8.2029.`); }
   if (e.noticeValue > MAX_NOTICE) return toast(`Die Kündigungsfrist darf höchstens ${MAX_NOTICE} ${{ days: 'Tage', weeks: 'Wochen', months: 'Monate' }[e.noticeUnit]} lang sein.`);
@@ -2741,18 +2747,23 @@ function loanMissing(e) {
   const m = [], ann = e.kind !== 'private';
   if (!e.name) m.push(['lo-name', 'Name']);
   if (Number.isNaN(e.principal)) m.push(['lo-principal', 'Kreditbetrag (nicht lesbar)']); else if (!(e.principal > 0)) m.push(['lo-principal', 'Kreditbetrag']);
-  if (!e.start || !/^\d{4}-\d{2}-\d{2}$/.test(e.start)) m.push(['lo-start', 'Auszahlung am']);
+  if (!isoOk(e.start)) m.push(['lo-start', 'Auszahlung am']);
+  if (ann && Number.isNaN(e.rate)) m.push(['lo-rate', 'Sollzins (nicht lesbar)']);
   if (ann && Number.isNaN(e.payment)) m.push(['lo-payment', 'Rate (nicht lesbar)']); else if (ann && !(e.payment > 0)) m.push(['lo-payment', 'Rate (oder Laufzeit eintragen und „Rate berechnen“)']);
   if (ann && Number.isNaN(e.balance)) m.push(['lo-balance', 'Restschuld (nicht lesbar)']);
   if (ann && e.balance != null && !Number.isNaN(e.balance) && !e.balanceDate) m.push(['lo-baldate', 'Stand am (Datum zur Restschuld)']);
-  if (ann && e.fixedUntil && !/^\d{4}-\d{2}-\d{2}$/.test(e.fixedUntil)) m.push(['lo-fixed', 'Zinsbindung bis (kein gültiges Datum)']);
-  if (ann && e.acct && e.direction !== 'claim' && e.bankInterest && !/^\d{4}-\d{2}-\d{2}$/.test(e.bankInterest)) m.push(['lo-bankint', 'Bank bucht Zinsen selbst, ab (kein gültiges Datum)']);
-  (e.extras || []).forEach((x, i) => { if (Number.isNaN(x.amount)) m.push(['lx-amt-' + i, `Betrag in Zeile ${i + 1} (nicht lesbar)`]); });
+  if (ann && e.balanceDate && !isoOk(e.balanceDate)) m.push(['lo-baldate', 'Stand am (kein gültiges Datum)']);
+  if (ann && e.fixedUntil && !isoOk(e.fixedUntil)) m.push(['lo-fixed', 'Zinsbindung bis (kein gültiges Datum)']);
+  if (ann && e.acct && e.direction !== 'claim' && e.bankInterest && !isoOk(e.bankInterest)) m.push(['lo-bankint', 'Bank bucht Zinsen selbst, ab (kein gültiges Datum)']);
+  (e.extras || []).forEach((x, i) => {
+    if (x.amount && !isoOk(x.date)) m.push(['lx-date-' + i, `Datum in Zeile ${i + 1}${x.date ? ' (kein gültiges Datum)' : ''}`]);
+    if (Number.isNaN(x.amount)) m.push(['lx-amt-' + i, `Betrag in Zeile ${i + 1} (nicht lesbar)`]);
+  });
   return m;
 }
 function loanForm() {
   const e = ED, ann = e.kind !== 'private', opt = (o, cur) => Object.entries(o).map(([k, l]) => `<option value="${k}" ${k === cur ? 'selected' : ''}>${l}</option>`).join('');
-  const miss = e.tried ? loanMissing(e) : [];
+  const miss = e.tried ? loanMissing(e) : [], raw = (id, text) => esc((e.raw || {})[id] ?? text);   // Unlesbares bleibt beim Neuzeichnen stehen
   return `<form id="ed-form" class="ed" novalidate>
     <div class="row spread"><h2>${e.isNew ? 'Neuer Kredit' : 'Kredit bearbeiten'}</h2><button type="button" class="icon" data-ed="close" aria-label="Schließen">✕</button></div>
     ${miss.length ? `<p class="missing-note" role="alert">Zum Speichern fehlt noch: ${esc(miss.map(x => x[1]).join(', '))}. Die Felder sind rot markiert.</p>` : ''}
@@ -2761,16 +2772,16 @@ function loanForm() {
       <label class="field"><span>Art</span><select id="lo-kind">${opt({ annuity: 'Kredit mit fester Rate', private: 'Privat, ohne festen Plan' }, e.kind)}</select></label>
       <label class="field"><span>Richtung</span><select id="lo-dir">${opt({ debt: 'Ich schulde', claim: 'Mir wird geschuldet' }, e.direction)}</select></label>
       <label class="field"><span>${e.direction === 'claim' ? 'Schuldner' : 'Kreditgeber'}</span><input type="text" id="lo-lender" value="${esc(e.lender)}"></label>
-      <label class="field"><span>Kreditbetrag in €</span><input type="text" id="lo-principal" inputmode="decimal" value="${e.principal ? amtDE(e.principal) : ''}"></label>
+      <label class="field"><span>Kreditbetrag in €</span><input type="text" id="lo-principal" inputmode="decimal" value="${raw('lo-principal', e.principal ? amtDE(e.principal) : '')}"></label>
       <label class="field"><span>Auszahlung am</span><input type="date" id="lo-start" value="${esc(e.start)}"></label>
       ${ann ? `
-      <label class="field"><span>Sollzins in % pro Jahr</span><input type="text" id="lo-rate" inputmode="decimal" value="${e.rate ? String(e.rate).replace('.', ',') : ''}" placeholder="z. B. 3,45"></label>
+      <label class="field"><span>Sollzins in % pro Jahr</span><input type="text" id="lo-rate" inputmode="decimal" value="${raw('lo-rate', e.rate ? String(e.rate).replace('.', ',') : '')}" placeholder="z. B. 3,45"></label>
       <label class="field"><span>Rhythmus</span><select id="lo-interval">${opt({ monthly: 'monatlich', quarterly: 'vierteljährlich' }, e.interval)}</select></label>
-      <label class="field"><span>Rate in €</span><input type="text" id="lo-payment" inputmode="decimal" value="${e.payment ? amtDE(e.payment) : ''}"></label>
+      <label class="field"><span>Rate in €</span><input type="text" id="lo-payment" inputmode="decimal" value="${raw('lo-payment', e.payment ? amtDE(e.payment) : '')}"></label>
       <label class="field"><span>Oder Laufzeit in Jahren</span><div class="row nowrap"><input type="number" id="lo-years" min="1" max="40" value="${esc(e.years)}" style="width:80px" aria-label="Laufzeit in Jahren"><button type="button" data-ed="calcrate">Rate berechnen</button></div></label>
       <label class="field"><span>Zinsbindung bis</span><input type="date" id="lo-fixed" value="${esc(e.fixedUntil)}"></label>
       <label class="field"><span>Sondertilgung erlaubt, % pro Jahr</span><input type="number" id="lo-extrapct" min="0" max="100" value="${e.extraPct ?? 0}"></label>
-      <label class="field"><span>Restschuld laut Bank (optional)</span><input type="text" id="lo-balance" inputmode="decimal" value="${e.balance != null ? amtDE(e.balance) : ''}" placeholder="vom letzten Auszug"></label>
+      <label class="field"><span>Restschuld laut Bank (optional)</span><input type="text" id="lo-balance" inputmode="decimal" value="${raw('lo-balance', e.balance != null ? amtDE(e.balance) : '')}" placeholder="vom letzten Auszug"></label>
       <label class="field"><span>Stand am</span><input type="date" id="lo-baldate" value="${esc(e.balanceDate)}"></label>` : ''}
       <label class="field"><span>Kreditkonto (aus dem Import)</span><select id="lo-acct"><option value="">keins</option>${Object.keys(DB.accounts).sort((a, b) => a.localeCompare(b, 'de')).map(a => `<option value="${esc(a)}" ${a === e.acct ? 'selected' : ''}>${esc(a)}</option>`).join('')}</select></label>
       ${e.acct ? '' : `<label class="field"><span>Zahlungen erkennen am Text</span><input type="text" id="lo-match" list="payeelist" value="${esc(e.match)}" placeholder="optional"></label>`}
@@ -2783,7 +2794,7 @@ function loanForm() {
       <div class="row spread"><h3>${ann ? 'Geleistete Sondertilgungen' : 'Rückzahlungen'}</h3><button type="button" data-ed="addextra">+ Eintrag</button></div>
       ${(e.extras || []).length ? `<table><tbody>${e.extras.map((x, i) => `<tr>
         <td><input type="date" id="lx-date-${i}" value="${esc(x.date)}" aria-label="Datum"></td>
-        <td class="r"><input type="text" id="lx-amt-${i}" inputmode="decimal" value="${x.amount ? amtDE(x.amount) : ''}" style="width:120px;text-align:right" aria-label="Betrag"></td>
+        <td class="r"><input type="text" id="lx-amt-${i}" inputmode="decimal" value="${esc(x.raw ?? (x.amount ? amtDE(x.amount) : ''))}" style="width:120px;text-align:right" aria-label="Betrag"></td>
         <td><button type="button" class="icon" data-ed="rmextra" data-i="${i}" aria-label="Eintrag entfernen">✕</button></td></tr>`).join('')}</tbody></table>` : '<p class="muted">Noch keine.</p>'}
     </div>
     <div class="preview" id="lo-preview" aria-live="polite"></div>
@@ -2801,20 +2812,27 @@ function markLoanMissing() {
 }
 function readLoan() {
   const e = ED, v = id => { const el = $('#' + id); return el ? el.value : undefined; };
-  const amt = s => { if (s === undefined) return undefined; s = s.trim(); if (!s) return 0; try { return Math.abs(QIF.amount(s)); } catch (err) { return NaN; } };
+  const amt = s => { if (s === undefined) return undefined; s = s.trim(); if (!s) return 0; try { return Math.abs(QIF.amount(s, true)); } catch (err) { return NaN; } };
   e.name = v('lo-name').trim(); e.kind = v('lo-kind'); e.direction = v('lo-dir'); e.lender = v('lo-lender').trim();
-  e.principal = amt(v('lo-principal')); e.start = v('lo-start'); e.note = v('lo-note').trim();
+  e.raw = Object.fromEntries(Object.entries(e.raw || {}).filter(([id]) => v(id) === undefined));   // „Privat“ zeigt nicht alle Felder
+  const num = id => { const n = amt(v(id)); if (Number.isNaN(n)) e.raw[id] = v(id); return n; };
+  e.principal = num('lo-principal'); e.start = v('lo-start'); e.note = v('lo-note').trim();
   const newAcct = v('lo-acct') || '';
   if (v('lo-match') !== undefined) e.match = v('lo-match').trim();
   e.acctChanged = newAcct !== e.acct; e.acct = newAcct;
   const bi = $('#lo-bankint'); if (bi) e.bankInterest = bi.value;
   if (v('lo-rate') !== undefined) {
-    e.rate = parseFloat((v('lo-rate') || '0').replace(',', '.')) || 0;
-    e.interval = v('lo-interval'); e.payment = amt(v('lo-payment')); e.years = v('lo-years');
+    const z = v('lo-rate').trim(), n = z.match(/^([-+]?[\d.,]*\d)[\s%€.,a-zäöü]*$/i);   // „3,45 %“ und „3,45 p. a.“ gehen auch
+    e.rate = !z ? 0 : n ? +n[1].replace(',', '.') : NaN;
+    if (Number.isNaN(e.rate)) e.raw['lo-rate'] = v('lo-rate');
+    e.interval = v('lo-interval'); e.payment = num('lo-payment'); e.years = v('lo-years');
     e.fixedUntil = v('lo-fixed'); e.extraPct = +v('lo-extrapct') || 0;
-    const b = v('lo-balance').trim(); e.balance = b ? amt(b) : null; e.balanceDate = v('lo-baldate');
+    const b = v('lo-balance').trim(); e.balance = b ? num('lo-balance') : null; e.balanceDate = v('lo-baldate');
   }
-  e.extras = (e.extras || []).map((x, i) => ({ date: v('lx-date-' + i) ?? x.date, amount: amt(v('lx-amt-' + i)) ?? x.amount }));
+  e.extras = (e.extras || []).map((x, i) => {
+    const s = v('lx-amt-' + i), a = amt(s) ?? x.amount;
+    return Object.assign({ date: v('lx-date-' + i) ?? x.date, amount: a }, Number.isNaN(a) ? { raw: s ?? x.raw } : {});
+  });
 }
 function updateLoanPreview() {
   const el = $('#lo-preview'); if (!el || !ED || ED.mode !== 'loan') return;
@@ -2825,8 +2843,9 @@ function updateLoanPreview() {
     const paid = e.extras.reduce((s, x) => s + (x.amount || 0), 0);
     el.innerHTML = `<p>Noch offen: <b>${money(Math.max(0, e.principal - paid))}</b> von ${money(e.principal)}.</p>`; return;
   }
+  if (Number.isNaN(e.rate)) { el.innerHTML = '<p class="muted">Der Sollzins ist nicht lesbar. Beispiel: 3,45.</p>'; return; }
   if (!(e.payment > 0)) { el.innerHTML = '<p class="muted">Trage die Rate ein oder berechne sie aus der Laufzeit.</p>'; return; }
-  const i = loanInfo(Object.assign({}, e, { balance: e.balance && e.balanceDate ? e.balance : null }));
+  const i = loanInfo(Object.assign({}, e, { balance: e.balance && isoOk(e.balanceDate) ? e.balance : null, extras: e.extras.filter(x => isoOk(x.date)) }));
   if (i.s.neverEnds) { el.innerHTML = `<p class="neg">Die Rate von ${money(e.payment)} deckt nicht einmal die Zinsen. Der Kredit würde nie abbezahlt.</p>`; return; }
   const first = i.s.rows.find(x => !x.extra);
   el.innerHTML = `<p>Schuldenfrei am <b>${dDE(i.s.end)}</b>. Restschuld heute <b>${money(i.balanceToday)}</b>.</p>
@@ -2842,7 +2861,8 @@ function saveLoan() {
     const first = $('#' + miss[0][0]); if (first) first.focus();
     return toast(`Noch nicht gespeichert. Es fehlt: ${miss.map(x => x[1]).join(', ')}.`, null, 9000);
   }
-  const l = {}; for (const k of Object.keys(newLoan())) l[k] = e[k];
+  const l = {}, none = newLoan(); for (const k of Object.keys(none)) l[k] = Number.isNaN(e[k]) ? none[k] : e[k];   // nur „Privat“: Felder, die dort nicht zu sehen sind
+  if (!isoOk(l.balanceDate)) l.balanceDate = '';
   l.extras = e.extras.filter(x => x.date && x.amount > 0).sort((a, b) => a.date.localeCompare(b.date));
   const other = l.acct && DB.loans.find(x => x.acct === l.acct && x.id !== l.id);
   if (other) return toast(`Das Konto „${l.acct}“ ist schon mit „${other.name}“ verknüpft.`);
@@ -5647,10 +5667,11 @@ function yearPlan(s) {
 }
 function simPanel(l, base) {
   const sm = UI.sim[l.id] || {};
-  const active = sm.once > 0 || sm.yearly > 0 || sm.newRate > 0;
+  const active = sm.once > 0 || sm.yearly > 0 || sm.newRate > 0, badDate = sm.once > 0 && sm.onceDate && !isoOk(sm.onceDate);
   let result = '';
   const yearlyLimit = Math.round(l.principal * (l.extraPct || 0) / 100);
-  if (active) {
+  if (active && badDate) result = `<p class="neg">„${esc(sm.onceDate)}“ ist kein gültiges Datum.</p>`;
+  else if (active) {
     const s = loanInfo(l, sm), bi = loanInfo(l);
     const saved = bi.interestLeft - s.interestLeft, months = (bi.paymentsLeft - s.paymentsLeft) * (l.interval === 'quarterly' ? 3 : 1);
     const warn = [];
@@ -5676,7 +5697,7 @@ function simPanel(l, base) {
     </div>
     ${yearlyLimit ? `<p class="muted">Erlaubt: ${l.extraPct} % pro Jahr, also bis ${money(yearlyLimit)}.</p>` : ''}
     ${result || '<p class="muted">Trage einen Betrag ein, dann siehst du Ersparnis und neues Ende.</p>'}
-    ${active ? `<div class="row"><button data-simsave="${esc(l.id)}" ${sm.once > 0 ? '' : 'disabled title="Nur einmalige Sondertilgungen lassen sich eintragen"'}>Einmalige Sondertilgung als geleistet eintragen</button><button data-simclear="${esc(l.id)}">Zurücksetzen</button></div>` : ''}
+    ${active ? `<div class="row"><button data-simsave="${esc(l.id)}" ${badDate ? 'disabled title="Das Datum ist nicht gültig"' : sm.once > 0 ? '' : 'disabled title="Nur einmalige Sondertilgungen lassen sich eintragen"'}>Einmalige Sondertilgung als geleistet eintragen</button><button data-simclear="${esc(l.id)}">Zurücksetzen</button></div>` : ''}
   </details>`;
 }
 function loanPanel(l) {
@@ -5985,7 +6006,7 @@ function createCashAcct() {
 }
 function saveCashOpening() {
   const a = DB.accounts[(UI.kasse || {}).acct]; if (!a) return;
-  let v; try { v = QIF.amount($('#ka-open').value.trim() || '0'); } catch (err) { return toast('Betrag nicht lesbar.'); }
+  let v; try { v = QIF.amount($('#ka-open').value.trim() || '0', true); } catch (err) { return toast('Betrag nicht lesbar.'); }
   a.opening = v; a.locked = true; save(); render();
   toast(`Anfangsbestand ${money(v)} übernommen.`);
 }
@@ -6049,8 +6070,8 @@ function readCash() {
 function saveCash(more) {
   readCash();
   const e = ED;
-  let amt; try { amt = Math.abs(QIF.amount(String(e.amount || '0'))); } catch (err) { amt = NaN; }
-  if (!(amt > 0)) { toast('Bitte einen Betrag eingeben.'); const el = $('#ca-amount'); if (el) el.focus(); return; }
+  let amt; try { amt = Math.abs(QIF.amount(String(e.amount || '0'), true)); } catch (err) { amt = NaN; }
+  if (!(amt > 0)) { toast(Number.isNaN(amt) ? 'Betrag nicht lesbar.' : 'Bitte einen Betrag eingeben.'); const el = $('#ca-amount'); if (el) el.focus(); return; }
   if (!DB.accounts[e.acct]) return toast('Bitte eine Kasse wählen.');
   if (!/^\d{4}-\d{2}-\d{2}$/.test(e.date)) return toast('Bitte ein gültiges Datum eingeben.');
   const mk = (acct, amount) => { const t = { id: ++DB.seq, imp: null, number: '', cleared: '', acct, date: e.date, amount, payee: '', memo: e.memo, category: '', cls: '', transfer: null, splits: [], tags: [] }; t.key = 'm' + t.id; DB.tx.push(t); return t; };
@@ -6589,7 +6610,7 @@ document.addEventListener('change', e => {
   else if (t.dataset.sim) {
     const id = t.dataset.sim, f = t.dataset.simf, sm = UI.sim[id] = UI.sim[id] || {};
     if (f === 'onceDate') sm.onceDate = t.value;
-    else { const s = t.value.trim(); try { sm[f] = s ? Math.abs(QIF.amount(s)) : 0; } catch (err) { return toast('Betrag nicht lesbar.'); } }
+    else { const s = t.value.trim(); try { sm[f] = s ? Math.abs(QIF.amount(s, true)) : 0; } catch (err) { return toast('Betrag nicht lesbar.'); } }
     UI.open[id + 'sim'] = true; render();
   }
   else if (t.dataset.ruleactive) { const r = DB.rules.find(x => x.id === t.dataset.ruleactive); r.active = t.checked; save(); render(); }
@@ -6686,12 +6707,12 @@ document.addEventListener('change', e => {
   else if (t.dataset.logo && t.files[0]) setLogo(t.dataset.logo, t.files[0]);
   else if (t.dataset.open) {
     if (DB.accounts[t.dataset.open].locked) return render();
-    try { DB.accounts[t.dataset.open].opening = QIF.amount(t.value); save(); render(); } catch (err) { toast('Betrag nicht lesbar.'); }
+    try { DB.accounts[t.dataset.open].opening = QIF.amount(t.value, true); save(); render(); } catch (err) { toast('Betrag nicht lesbar.'); }
   }
   else if (t.dataset.bank) {
     const name = t.dataset.bank, a = DB.accounts[name];
     if (!t.value.trim()) { delete a.bank; save(); return render(); }
-    try { setBankBalance(name, QIF.amount(t.value), $('#bankd-' + slug(name)).value || TODAY); } catch (err) { toast('Betrag nicht lesbar.'); }
+    try { setBankBalance(name, QIF.amount(t.value, true), $('#bankd-' + slug(name)).value || TODAY); } catch (err) { toast('Betrag nicht lesbar.'); }
   }
   else if (t.dataset.bankdate) {
     const a = DB.accounts[t.dataset.bankdate];
@@ -6813,7 +6834,8 @@ function editorClick(t) {
     readLoan();
     if (a === 'calcrate') {
       if (!(ED.principal > 0) || !(+ED.years > 0)) return toast('Für die Berechnung brauche ich Kreditbetrag und Laufzeit.');
-      ED.payment = annuity(ED.principal, ED.rate, +ED.years, ED.interval === 'quarterly' ? 3 : 1); showDialog();
+      if (Number.isNaN(ED.rate)) return toast('Sollzins nicht lesbar. Beispiel: 3,45.');
+      delete ED.raw['lo-payment']; ED.payment = annuity(ED.principal, ED.rate, +ED.years, ED.interval === 'quarterly' ? 3 : 1); showDialog();
       return toast(`Rate: ${money(ED.payment)}`);
     }
     if (a === 'addextra') { ED.extras.push({ date: TODAY, amount: 0 }); return showDialog(); }
@@ -7004,7 +7026,7 @@ document.addEventListener('click', e => {
   if (t.dataset.simclear) { delete UI.sim[t.dataset.simclear]; return render(); }
   if (t.dataset.simsave) {
     const l = DB.loans.find(x => x.id === t.dataset.simsave), sm = UI.sim[l.id] || {};
-    if (!(sm.once > 0)) return;
+    if (!(sm.once > 0) || (sm.onceDate && !isoOk(sm.onceDate))) return;
     l.extras = (l.extras || []).concat([{ date: sm.onceDate || TODAY, amount: sm.once }]).sort((a, b) => a.date.localeCompare(b.date));
     delete UI.sim[l.id]; save(); render();
     return toast(`Sondertilgung über ${money(sm.once)} eingetragen.`);
