@@ -107,7 +107,7 @@ tr.xin > td:first-child { box-shadow: inset 3px 0 0 var(--tin); }
 .chart a.mbar .hit { fill: transparent; }
 .chart a.mbar:hover rect:not(.hit), .chart a.mbar:focus rect:not(.hit) { opacity: .8; }
 .chart a.mbar:focus { outline: none; } .chart a.mbar:focus .hit { fill: var(--accent-soft); }
-.legend { display: flex; gap: 14px; font-size: 0.857rem; color: var(--muted); }
+.legend { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 0.857rem; color: var(--muted); }
 .legend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 5px; vertical-align: -1px; }
 .drop { border: 2px dashed var(--line); border-radius: 10px; padding: 28px; text-align: center; display: flex; flex-direction: column; gap: 10px; align-items: center; }
 .drop.over { border-color: var(--accent); background: var(--accent-soft); }
@@ -1085,7 +1085,8 @@ function onlineStatus(i) {
   return ['Nur Datei-Import', ''];
 }
 const activeNames = () => new Set(Object.values(DB.accounts).filter(a => !a.inactive).map(a => a.name));
-const slug = s => String(s).replace(/[^a-z0-9]/gi, '_');
+/* Kennung für Felder auf der Seite. Verschiedene Namen ergeben verschiedene Kennungen, auch „Haus Kasse“ und „Haus-Kasse“. */
+const slug = s => String(s).replace(/[^a-z0-9]/gi, c => '_' + c.charCodeAt(0).toString(16) + '_');
 
 /* ---------- Datenmodell ergänzen ----------
    Tags: Quicken-Klassen werden zu Tags. Umbuchungen: beide Seiten werden miteinander verknüpft,
@@ -3122,7 +3123,7 @@ function buildExport(o) {
         rows.push([...base.slice(0, 4), cat, base[5], C(t.amount), 'EUR', t.transfer && t.transfer !== t.acct ? t.transfer : t.transfer ? 'Eröffnungssaldo' : '', '', t.number]);
       }
     }
-    return { name: `buchungen${o.year ? '-' + o.year : ''}${o.acct ? '-' + slug(o.acct) : ''}`, head, rows };
+    return { name: `buchungen${o.year ? '-' + o.year : ''}${o.acct ? '-' + o.acct.replace(/[^a-z0-9]/gi, '_') : ''}`, head, rows };
   }
   if (o.kind === 'cats') {
     const y = o.year || TODAY.slice(0, 4), m = {};
@@ -5282,7 +5283,7 @@ function currentTxList() {
     (!f.month || t.date.startsWith(f.month)) &&
     (!f.cat || (f.cat === '__none' ? isUncategorized(t) : f.cat === '__xfer' ? (t.transfer && t.transfer !== t.acct) : f.cat === '__noxfer' ? !isXferTx(t) : f.cat === '__xhint' ? !!transferHint(t, UI.xidx || (UI.xidx = xferIndex())) : txInCat(t, f.cat))) &&
     (!f.tag || (f.tag === '__none' ? !(t.tags || []).length : (t.tags || []).includes(f.tag))) &&
-    (!f.q || (displayPayee(t) + ' ' + t.memo + ' ' + t.category + ' ' + (t.tags || []).join(' ') + ' ' + (t.amount / 100).toFixed(2).replace('.', ',')).toLowerCase().includes(f.q.toLowerCase())));
+    (!f.q || (displayPayee(t) + ' ' + t.memo + ' ' + t.category + ' ' + (t.tags || []).join(' ') + ' ' + (t.amount / 100).toFixed(2).replace('.', ',') + ' ' + money(t.amount).slice(0, -2)).toLowerCase().includes(f.q.toLowerCase())));
 }
 Views.buchungen = () => {
   if (!DB.tx.length && !Object.keys(DB.accounts).length) return emptyState();
@@ -5952,7 +5953,7 @@ Views.kasse = () => {
     : t.splits && t.splits.length ? '<span class="chip">aufgeteilt</span>' : t.category ? `<span class="cat-cell">${catIcon(t.category)}<span>${esc(t.category)}</span></span>` : '<span class="muted">ohne Kategorie</span>';
   const rule = DB.rules.find(r => r.transfer === a.name && r.op === 'regex' && r.value === ATM_RULE);
   return `<div class="row spread"><h1>Kassenbuch</h1><div class="row no-print"><button data-print="1" title="Das Kassenbuch drucken oder als PDF speichern">Drucken</button><button class="primary" data-cashquick="1">+ Bargeld erfassen</button></div></div>
-    <div class="row">${list.length > 1 ? `<label class="row">Kasse <select id="ka-acct">${list.map(x => `<option ${x.name === a.name ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</select></label>` : `<b>${esc(a.name)}</b>`}
+    <div class="row">${list.length > 1 ? `<label class="row">Kasse <select id="ka-acct">${list.map(x => `<option value="${esc(x.name)}" ${x.name === a.name ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</select></label>` : `<b>${esc(a.name)}</b>`}
       <label class="row">Monat <select id="ka-month"><option value="">Alle</option>${months.map(m => `<option value="${m}" ${m === K.month ? 'selected' : ''}>${mLabel(m)}</option>`).join('')}</select></label></div>
     ${txs.length ? '' : `<div class="panel"><h2>Wie viel Bargeld hast du gerade?</h2>
       <div class="row"><input type="text" id="ka-open" inputmode="decimal" placeholder="0,00" value="${a.opening ? amtDE(a.opening) : ''}" style="width:140px;text-align:right" aria-label="Aktueller Bestand in Euro"> €
@@ -6026,14 +6027,14 @@ function cashForm() {
     <div class="row spread"><h2>Bargeld erfassen</h2><button type="button" class="icon" data-ed="close" aria-label="Schließen">✕</button></div>
     <div class="seg" role="radiogroup" aria-label="Art">${Object.entries(kinds).map(([k, l]) => `<label><input type="radio" name="ca-kind" value="${k}" ${e.kind === k ? 'checked' : ''}><span>${l}</span></label>`).join('')}</div>
     <label class="field"><span>Betrag in €</span><input type="text" id="ca-amount" class="cash-amount" inputmode="decimal" placeholder="0,00" value="${esc(e.amount)}" autocomplete="off" autofocus></label>
-    ${e.kind === 'tin' ? `<label class="field"><span>Abgehoben von</span><select id="ca-other">${banks.map(a => `<option ${a.name === e.other ? 'selected' : ''}>${esc(a.name)}</option>`).join('')}</select></label>
+    ${e.kind === 'tin' ? `<label class="field"><span>Abgehoben von</span><select id="ca-other">${banks.map(a => `<option value="${esc(a.name)}" ${a.name === e.other ? 'selected' : ''}>${esc(a.name)}</option>`).join('')}</select></label>
         <p class="muted">Bucht die Abhebung als Umbuchung vom Konto in die Kasse. Kommt sie später mit dem Kontoauszug, erkennt der Import sie als vorhanden.</p>`
       : `<div class="field"><span>Kategorie</span>${cats.length ? `<div class="cash-cats">${cats.map(c => `<button type="button" data-ed="cashcat" data-cat="${esc(c)}" class="${c === e.category ? 'on' : ''}" aria-pressed="${c === e.category}" title="${esc(c)}">${catIcon(c, true)}<span>${esc(c.split(':').pop())}</span></button>`).join('')}</div>` : ''}
         <input type="text" id="ca-cat" list="catlist" value="${esc(e.category)}" placeholder="${cats.length ? 'oder eintippen' : 'z. B. Lebensmittel'}" aria-label="Kategorie"></div>
         <label class="field"><span>Wo oder wofür (optional)</span><input type="text" id="ca-payee" list="payeelist" value="${esc(e.payee)}" placeholder="z. B. Bäckerei"></label>`}
     <details ${e.more ? 'open' : ''} id="ca-more"><summary>Datum${list.length > 1 ? ', Kasse' : ''} und Notiz</summary><div class="form">
       <label class="field"><span>Datum</span><input type="date" id="ca-date" value="${esc(e.date)}"></label>
-      ${list.length > 1 ? `<label class="field"><span>Kasse</span><select id="ca-acct">${list.map(a => `<option ${a.name === e.acct ? 'selected' : ''}>${esc(a.name)}</option>`).join('')}</select></label>` : ''}
+      ${list.length > 1 ? `<label class="field"><span>Kasse</span><select id="ca-acct">${list.map(a => `<option value="${esc(a.name)}" ${a.name === e.acct ? 'selected' : ''}>${esc(a.name)}</option>`).join('')}</select></label>` : ''}
       <label class="field wide"><span>Notiz</span><input type="text" id="ca-memo" value="${esc(e.memo)}"></label></div></details>
     <div class="row spread ed-foot"><span class="muted">${esc(e.acct)}: ${money(cashBalance(e.acct))}</span>
       <div class="row"><button type="button" data-ed="cashmore" title="Speichern und gleich die nächste erfassen">Speichern + nächste</button><button type="submit" class="primary">Speichern</button></div></div>
@@ -6401,7 +6402,7 @@ Views.konten = () => {
         <td class="r"><div class="row nowrap" style="justify-content:flex-end"><a class="btn" href="#kredite">Zum Kredit</a><button data-acctedit="${esc(a.name)}">Konto bearbeiten</button></div></td></tr>`; }).join('')}</tbody></table></div>` : ''}
     ${statementsPanel()}
     <div class="panel"><h2>Bisherige Importe</h2>
-      ${DB.imports.length ? `<table><tbody>${DB.imports.slice().reverse().map(i => `<tr><td>${esc(i.file)}</td><td class="num">${new Date(i.date).toLocaleString('de-DE')}</td><td class="r num">${i.count} Buchungen</td><td class="r"><button data-undo="${esc(i.id)}">Rückgängig</button></td></tr>`).join('')}</tbody></table>` : '<p class="muted">Noch nichts importiert.</p>'}
+      ${DB.imports.length ? `<div class="table-wrap"><table><tbody>${DB.imports.slice().reverse().map(i => `<tr><td>${esc(i.file)}</td><td class="num">${new Date(i.date).toLocaleString('de-DE')}</td><td class="r num">${i.count} Buchungen</td><td class="r"><button data-undo="${esc(i.id)}">Rückgängig</button></td></tr>`).join('')}</tbody></table></div>` : '<p class="muted">Noch nichts importiert.</p>'}
     </div>
     ${exportPanel()}
     <div class="panel"><h2>Backup</h2>
@@ -6566,7 +6567,8 @@ function printView() { window.print(); }
 window.addEventListener('beforeprint', () => {
   const view = location.hash.slice(1) || 'uebersicht', title = ($('#nav a[aria-current="page"]') || {}).textContent || 'Kontor';
   if (view === 'buchungen' && UI.limit < 100000) { printLimit = UI.limit; UI.limit = 100000; render(); }
-  const f = UI.f, filt = view === 'buchungen' ? [f.acct, f.month, f.cat && f.cat.replace(/^__none$/, 'ohne Kategorie'), f.tag, f.q && '„' + f.q + '“', f.kind && KIND_FILTERS[f.kind]].filter(Boolean).join(' · ') : '';
+  const f = UI.f, lab = (v, id) => ((/^(g:(type|grp):|__(none|xfer|noxfer|xhint)$)/.test(v) && $(id) && [...$(id).options].find(o => o.value === v)) || { text: v }).text;   // Gruppen und Sonderfilter so nennen wie im Auswahlfeld
+  const filt = view === 'buchungen' ? [lab(f.acct, '#f-acct'), f.month, lab(f.cat && f.cat.replace(/^__none$/, 'ohne Kategorie'), '#f-cat'), lab(f.tag, '#f-tag'), f.q && '„' + f.q + '“', f.kind && KIND_FILTERS[f.kind]].filter(Boolean).join(' · ') : '';
   $('#main').insertAdjacentHTML('afterbegin', `<p class="print-head" id="print-head">Kontor${Profile.id !== 'main' ? ' · ' + esc(Profile.cur().name) : ''} · ${esc(title.trim())}${filt ? ' · ' + esc(filt) : ''} · gedruckt am ${dDE(TODAY)}</p>`);
 });
 window.addEventListener('afterprint', () => {
