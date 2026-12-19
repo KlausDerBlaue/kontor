@@ -28,6 +28,7 @@ from decimal import Decimal
 PRODUCT_ID = os.environ.get('FINTS_PRODUCT_ID', '').strip()
 WAIT_SECONDS = 300          # so lange wartet ein Abruf auf TAN oder Auswahl
 KEEP_SECONDS = 15 * 60      # danach wird eine Sitzung aufgeräumt
+BANK_SECONDS = 60           # so lange darf die Bank auf eine Anfrage schweigen
 
 SESSIONS = {}
 LOCK = threading.Lock()
@@ -376,6 +377,29 @@ def _log_internal(client):
     client.process_response_message = wrapped
 
 
+def _limit_wait(client):
+    """python-fints wartet ohne Grenze auf die Bank. Schweigt sie, endet die Anfrage nach BANK_SECONDS, und jede weitere dieses Abrufs
+    (übrige Konten, Abmelden) scheitert sofort, statt wieder so lange zu warten. Das Warten auf die TAN betrifft das nicht."""
+    import requests
+    from fints.exceptions import FinTSConnectionError
+    session = getattr(getattr(client, 'connection', None), 'session', None)
+    if session is None:
+        return
+    orig, silent = session.request, []
+
+    def request(*args, **kwargs):
+        if not silent:
+            try:
+                return orig(*args, **dict(kwargs, timeout=BANK_SECONDS))
+            except requests.RequestException as e:
+                # Bricht die Antwort mittendrin ab, meldet requests das als ConnectionError „Read timed out“
+                if not isinstance(e, requests.Timeout) and 'timed out' not in str(e):
+                    raise
+                silent.append(True)
+        raise FinTSConnectionError(f'Die Bank hat {BANK_SECONDS} Sekunden lang nicht geantwortet.')
+    session.request = request
+
+
 def _open(s, client):
     client.__enter__()
     if client.init_tan_response:
@@ -403,8 +427,15 @@ def run(s, cfg, pin, state_dir):
         kwargs = {'customer_id': cfg['customer'] or None, 'product_id': PRODUCT_ID}
         if blob:
             kwargs['from_data'] = blob
-        client = FinTS3PinTanClient(cfg['blz'], cfg['login'], pin, cfg['url'], **kwargs)
+        try:
+            client = FinTS3PinTanClient(cfg['blz'], cfg['login'], pin, cfg['url'], **kwargs)
+        except Exception as e:
+            if not kwargs.pop('from_data', None):
+                raise
+            _flog.warning('Gespeicherter Zustand nicht lesbar (%s), Anmeldung wie beim ersten Mal', type(e).__name__)
+            client = FinTS3PinTanClient(cfg['blz'], cfg['login'], pin, cfg['url'], **kwargs)
         pin = None
+        _limit_wait(client)
         _log_internal(client)
 
         # TAN-Verfahren: gemerktes, vorgegebenes, einziges, oder die App fragt
@@ -477,7 +508,13 @@ def run(s, cfg, pin, state_dir):
                         if attempt == 1 and _dialog_broken(e, new):
                             s.step('Die Bank hat die Sitzung beendet, verbinde neu …')
                             _close(client)
-                            _open(s, client)
+                            try:
+                                _open(s, client)
+                            except Exception as e2:
+                                if 'nicht geantwortet' not in str(e2):
+                                    raise
+                                row['error'] = str(e2)   # Bank schweigt: schon geholte Konten behalten
+                                break
 
             far, late = date.today() - timedelta(days=90), []
             for acc in accounts:
@@ -537,6 +574,8 @@ def run(s, cfg, pin, state_dir):
 def _friendly(e, msgs=()):
     name, text = type(e).__name__, str(e)
     bank = _bank_text(msgs)
+    if 'nicht geantwortet' in text:
+        return text
     if 'system_id' in text:
         return ('Die Bank hat die Anmeldung abgelehnt' + (f'. Meldung der Bank: {bank[:400]}' if bank else
                 ' (keine Begründung). Häufige Gründe: falscher Anmeldename (VR-NetKey oder Alias), falsche PIN, '
