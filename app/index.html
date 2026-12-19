@@ -1429,9 +1429,16 @@ const QIF = {
       else if (section) res.skipped[section] = (res.skipped[section] || 0) + 1;
       rec = {}; splits = [];
     };
-    text.split(/\r?\n/).forEach((ln, i) => {
+    // Fehlt hinter einer Buchung das „^“ (am Dateiende oder vor der nächsten Kopfzeile), zählt sie trotzdem. Ohne Betrag ist sie abgeschnitten
+    const unclosed = no => {
+      if (!section || !TXSEC.test(section) || !rec.D) return;
+      if ((rec.T ?? rec.U) === undefined) res.problems.push(`Zeile ${no}: Buchung unvollständig, der Betrag fehlt`); else end(no);
+    };
+    const lines = text.split(/\r?\n/);
+    lines.forEach((ln, i) => {
       if (!ln.trim()) return;
       if (ln[0] === '!') {
+        unclosed(i);
         const h = ln.trim();
         if (/^!Option:(MDY|DMY)$/i.test(h)) res.option = h.slice(8).toUpperCase();
         else if (/^!Type:/i.test(h)) section = h.slice(6).trim();
@@ -1445,6 +1452,7 @@ const QIF = {
       else if ((c === '$' || c === 'E') && splits.length) splits[splits.length - 1][c] = v;
       else rec[c] = v;
     });
+    unclosed(lines.length);
     // Datumsformat: ohne !Option entscheiden die Daten selbst. Passt nur eine Reihenfolge zu allen Daten, gilt sie.
     // Passen beide (alle Tage bis 12), gilt Tag.Monat bei Punkten (deutscher Export) und Monat/Tag sonst (Quicken US).
     const parts = res.tx.map(t => (t.rawDate.match(/(\d+)\D+(\d+)\D+(\d+)/) || []).slice(1).map(Number));
@@ -3153,6 +3161,10 @@ const CSV_GUESS = {
 };
 function parseCSV(text) {
   const sample = text.split(/\r?\n/).slice(0, 40).join('\n');
+  // Zuerst zählt die Kopfzeile: das Trennzeichen, mit dem die meisten Spaltentitel bekannt sind. Das bloße Zählen unten
+  // irrt sich, wenn vor wenigen Buchungen viel Vorspann mit Kommas im Text steht (ING). Ein Titel enthält kein anderes Trennzeichen
+  const heads = [';', ',', '\t'].map(d => ({ sep: d, n: Math.max(0, ...splitCSV(sample, d).slice(0, 30).map(r => knownTitles(r.filter(c => !/[;,\t]/.test(c))))) })).sort((a, b) => b.n - a.n);
+  if (heads[0].n >= 2 && heads[0].n > heads[1].n) return { sep: heads[0].sep, rows: splitCSV(text, heads[0].sep) };
   const guess = rowsOf => {
     let sep = ';', best = -1;
     for (const d of [';', ',', '\t']) {
@@ -3222,10 +3234,11 @@ function splitCSV(text, sep) {
   if (cell || row.length) { row.push(cell); rows.push(row); }
   return rows.map(r => r.map(x => x.trim())).filter(r => r.some(x => x));
 }
+const knownTitles = r => r.filter(c => Object.values(CSV_GUESS).some(re => re.test(c))).length;
 function findHeader(rows) {
   let bestI = 0, bestS = 0;
   rows.slice(0, 30).forEach((r, i) => {
-    const s = r.filter(c => Object.values(CSV_GUESS).some(re => re.test(c))).length;
+    const s = knownTitles(r);
     if (s > bestS) { bestS = s; bestI = i; }
   });
   return bestS >= 2 ? bestI : 0;
@@ -3316,9 +3329,12 @@ function csvTx(st) {
   };
   st.rows.slice(0, st.headerIdx).forEach(sumLine);
   const amtCols = [m.amount, m.debit, m.credit].filter(i => i !== undefined);
+  // Vorgemerkte Umsätze (Sparkasse: Spalte „Info“, DKB: „Status“) sind noch nicht gebucht: Betrag und Tag können sich ändern
+  const stateCols = head.map((h, i) => /^(info|status)$/i.test(h) ? i : -1).filter(i => i >= 0); let pending = 0;
   data.forEach((r, k) => {
     if (r.length < 2) return;
     if (sumLine(r)) return;
+    if (stateCols.some(i => /^(umsatz )?vorgemerkt$/i.test(r[i] || ''))) { pending++; return; }
     const line = st.headerIdx + k + 2;
     const date = m.date !== undefined ? parseDateAny(r[m.date], order) : null;
     if (!date) { if (r.filter(Boolean).length > 2) errors.push(`Zeile ${line}: Datum fehlt oder unlesbar`); return; }
@@ -3347,8 +3363,9 @@ function csvTx(st) {
     const hit = similar.get(t);
     if (hit) { t.dupId = hit.id; t.dup = hit.gen ? `Gegenbuchung vom ${dDE(hit.date)} wird durch diese Buchung ersetzt` : `ähnlich ${dDE(hit.date)} ${displayPayee(hit).slice(0, 30)}`; }
   }
-  return { head, tx: out, errors, summary };
+  return { head, tx: out, errors, summary, pending };
 }
+const pendingText = n => n ? `${n} ${n === 1 ? 'vorgemerkter Umsatz' : 'vorgemerkte Umsätze'} ausgelassen, ${n === 1 ? 'er kommt' : 'sie kommen'} mit dem nächsten Auszug, sobald die Bank gebucht hat.` : '';
 /* Welche Zeilen kommen neu dazu? Schon importierte nie, ähnliche nur ohne den Haken „überspringen“ */
 const csvFresh = (st, r) => r.tx.filter(t => !t.known && !(t.dup && st.skipDup));
 /* Kontodaten aus dem Vorspann der CSV (z. B. Postbank: „Konto;Filial-/Kontonummer;IBAN“ und darunter die Werte) */
@@ -3426,7 +3443,7 @@ function acctFromFileName(name) {
 }
 async function readCSVFile(file, buf, drop) {
   const st = csvState(file.name, buf, file.size);
-  if (!st) { toast(`In ${file.name} wurden keine Zeilen gefunden.`); return nextCsv(); }
+  if (!st) { toast(`In ${file.name} wurden keine Zeilen gefunden.`); return nextCsv() || render(); }
   if (drop) st.drop = drop;
   UI.pending = null; UI.csv = st;
   location.hash === '#import' ? render() : (location.hash = 'import');
@@ -3472,7 +3489,11 @@ function csvPanel() {
           ${DB.accounts[st.acct] && DB.accounts[st.acct].locked ? `<p class="muted">🔒 Anfangssaldo und Kontostand dieses Kontos sind gesperrt und werden nicht angepasst. Entsperren unter Konten &amp; Daten.</p>` : `<label class="row"><input type="checkbox" id="csv-fixopen" ${st.fixOpen ? 'checked' : ''}> <span>Anfangssaldo beim Import um ${money(diff)} anpassen</span></label>`}</div>`;
   }
   if (st.acct && withBal.length) {
-    const asc = r.tx.length > 1 && r.tx[0].date <= r.tx[r.tx.length - 1].date;
+    // Älteste Buchung zuerst? Bei nur einem Buchungstag entscheidet, in welcher Richtung Saldo und Beträge aufeinander folgen,
+    // passt beides (z. B. Buchung und Storno), die Angabe im Vorspann („Sortierung;Datum absteigend“)
+    const desc = st.rows.slice(0, st.headerIdx).some(x => /^sortierung/i.test(x[0]) && /absteigend/i.test(x.join(' ')));
+    const first = r.tx[0], last = r.tx[r.tx.length - 1], follows = d => r.tx.filter((t, i) => { const p = r.tx[i - d]; return p && p.balance != null && t.balance != null && p.balance + t.amount === t.balance; }).length;
+    const asc = r.tx.length > 1 && (first.date === last.date ? follows(1) - follows(-1) >= (desc ? 1 : 0) : first.date < last.date);
     const lastDate = dates[dates.length - 1], sameDay = withBal.filter(t => t.date === lastDate);
     const ref = sameDay.length ? (asc ? sameDay[sameDay.length - 1] : sameDay[0]) : null;
     if (ref) {
@@ -3498,6 +3519,7 @@ function csvPanel() {
     <section class="step-box"><h3 class="step">1 · Datei eingelesen</h3>
       <dl class="facts">${facts.map(([k, v]) => `<div><dt>${k}</dt><dd>${v}</dd></div>`).join('')}</dl>
       ${fileOk ? `<p class="muted">Vollständig: Anfangsstand ${money(opening.amount)} plus ${r.tx.length} Buchungen ergibt den Endstand.</p>` : fileOk === false ? `<p class="neg">Anfangsstand plus Buchungen ergeben nicht den Endstand der Bank. Eventuell fehlen Zeilen in der Datei.</p>` : ''}
+      ${r.pending ? `<p class="muted">${pendingText(r.pending)}</p>` : ''}
       ${r.errors.length ? `<details><summary class="neg">${r.errors.length} Zeilen nicht lesbar</summary><ul>${r.errors.slice(0, 20).map(x => `<li>${esc(x)}</li>`).join('')}</ul></details>` : ''}
     </section>
 
@@ -3825,7 +3847,7 @@ async function commitCSV(stArg, opts = {}) {
   save();   // erst speichern, dann hochladen: hängt das Hochladen, ist der Import trotzdem gesichert
   await archiveImported(st, st.acct);
   const acct = st.acct; if (UI.csv === st) UI.csv = null; save();
-  const msg = `${added.length} Buchungen in „${acct}“ importiert${removedN ? `, ${removedN} alte ersetzt` : ''}${relinked ? `, ${relinked} Umbuchungen zugeordnet` : ''}${upgraded + merged ? `, ${upgraded + merged} Umbuchungen mit vorhandenen Gegenbuchungen abgeglichen` : ''}${ruled ? `, ${ruled} per Regel zugeordnet` : ''}${ppLinked ? `, ${ppLinked} PayPal-Zahlungen verknüpft` : ''}.${skipped ? ` ${skipped === 1 ? '1 mögliches Duplikat' : skipped + ' mögliche Duplikate'} übersprungen (gleicher Betrag, höchstens 3 Tage Abstand).` : ''}`;
+  const msg = `${added.length} Buchungen in „${acct}“ importiert${removedN ? `, ${removedN} alte ersetzt` : ''}${relinked ? `, ${relinked} Umbuchungen zugeordnet` : ''}${upgraded + merged ? `, ${upgraded + merged} Umbuchungen mit vorhandenen Gegenbuchungen abgeglichen` : ''}${ruled ? `, ${ruled} per Regel zugeordnet` : ''}${ppLinked ? `, ${ppLinked} PayPal-Zahlungen verknüpft` : ''}.${skipped ? ` ${skipped === 1 ? '1 mögliches Duplikat' : skipped + ' mögliche Duplikate'} übersprungen (gleicher Betrag, höchstens 3 Tage Abstand).` : ''}${r.pending ? ' ' + pendingText(r.pending) : ''}`;
   if (opts.auto) return msg;
   if (nextCsv()) { toast(msg + ' Weiter mit der nächsten Datei.', null, 9000); return; }
   UI.f = Object.assign(NOFILTER(), { acct }); location.hash = 'buchungen'; render();
@@ -3974,6 +3996,7 @@ async function commitHold(stArg, opts = {}) {
   if (UI.csv === st) UI.csv = null; save();
   const msg = `Depotbestand „${acct}“ vom ${dDE(h.date)}: ${nNew} Positionen eingebucht${nFix ? `, ${nFix} Stückzahlen angeglichen` : ''}, ${plan.length - nNew - nFix} unverändert.`;
   if (opts.auto) return msg;
+  if (nextCsv()) { toast(msg + ' Weiter mit der nächsten Datei.', null, 9000); return; }
   location.hash = 'depot'; render(); toast(msg, null, 9000);
 }
 
@@ -4292,6 +4315,7 @@ async function commitTR(stArg, opts = {}) {
   if (UI.csv === st) UI.csv = null; save();
   const msg = `${added.filter(t => t.acct === cashA).length} Buchungen in „${cashA}“ und ${added.filter(t => t.acct === depA).length} in „${depA}“ importiert${removed ? `, ${removed} vom früheren Import ersetzt` : ''}${ovl.length ? `, ${ovl.length} doppelte aus anderen Importen ersetzt` : ''}${relinked + merged ? `, ${relinked + merged} Umbuchungen verknüpft` : ''}${ruled ? `, ${ruled} per Regel zugeordnet` : ''}.${empty.length ? ` „${empty.join('“, „')}“ ist jetzt leer und kann unter Konten & Daten gelöscht werden.` : ''}`;
   if (opts.auto) return msg;
+  if (nextCsv()) { toast(msg + ' Weiter mit der nächsten Datei.', null, 9000); return; }
   UI.f = Object.assign(NOFILTER(), { acct: cashA }); location.hash = 'buchungen'; render();
   toast(msg, { label: 'Rückgängig', run: () => { if (undoBlocked(mark, true)) return; DB = JSON.parse(snap); save(); render(); toast('Import rückgängig gemacht.'); } }, 12000);
 }
