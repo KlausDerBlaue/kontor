@@ -32,6 +32,8 @@ Cookie kontor_profile. Ein Profil kann ein eigenes Passwort haben: Anmeldung mit
 und diesem Passwort zeigt nur dieses Profil.
 """
 import base64
+import errno
+import functools
 import hashlib
 import hmac
 import ipaddress
@@ -277,7 +279,21 @@ def backup_copy(pid, kind, name):
     target = os.path.join(folder, name)
     if os.path.exists(target):
         return
-    shutil.copy2(src, target)
+    # Erst in eine Temp-Datei: Reicht der Platz nicht, bliebe sonst eine halbe Datei liegen, die als Sicherung zählt
+    tmp = target + '.tmp'
+    try:
+        shutil.copyfile(src, tmp)
+        try:
+            shutil.copystat(src, tmp)
+        except OSError:   # Rechte und Zeit kennt nicht jedes Dateisystem, die Kopie ist trotzdem vollständig
+            pass
+        os.replace(tmp, target)
+    except OSError:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
     for old in backup_files(pid, kind)[:-keep()]:
         try:
             os.remove(os.path.join(folder, old))
@@ -484,6 +500,25 @@ def is_home(ip, nets=None):
 
 
 # ---------- HTTP ----------
+
+DISK_ERRORS = {errno.ENOSPC: 'Der Datenträger auf dem Server ist voll.', errno.EDQUOT: 'Der Datenträger auf dem Server ist voll.',
+               errno.ENAMETOOLONG: 'Der Name ist zu lang.'}
+
+
+def report_disk_errors(route):
+    """Dateifehler (Datenträger voll, schreibgeschützt) als 500 mit Grund melden. Ohne Antwort hielte die App den Server für nicht erreichbar."""
+    @functools.wraps(route)
+    def run(self):
+        try:
+            return route(self)
+        except (ConnectionError, TimeoutError):   # Gegenseite weg, niemand liest die Antwort
+            raise
+        except OSError as e:
+            why = e.strerror or type(e).__name__
+            log(f'{self.command} {urlparse(self.path).path}: {why}')
+            return self.send_json(500, {'error': DISK_ERRORS.get(e.errno, f'Dateifehler auf dem Server: {why}.')})
+    return run
+
 
 class Handler(BaseHTTPRequestHandler):
     server_version = 'Kontor/' + VERSION
@@ -751,6 +786,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(500, {'error': f'{type(e).__name__}: {e}'})
         return self.send_json(404, {'error': 'Nicht gefunden'})
 
+    @report_disk_errors
     def do_PUT(self):
         path = urlparse(self.path).path
         if not self.host_ok() or not self.same_origin(False) or not self.authorized() or self.read_only(path):
@@ -764,8 +800,10 @@ class Handler(BaseHTTPRequestHandler):
             if n > MAX_BODY:
                 return self.send_json(413, {'error': 'Datei zu groß'})
             try:
-                qa = lambda k: (q.get(k) or [''])[0]
-                return self.send_json(200, drop.archive_upload(qa('acct'), qa('name'), self.read_body(n), qa('kind'), qa('year')))
+                qa, data = lambda k: (q.get(k) or [''])[0], self.read_body(n)
+                if len(data) < n:   # Verbindung abgebrochen: keine halbe Datei ablegen
+                    return self.send_json(400, {'error': 'Die Übertragung wurde abgebrochen, die Datei ist nicht abgelegt.'})
+                return self.send_json(200, drop.archive_upload(qa('acct'), qa('name'), data, qa('kind'), qa('year')))
             except ValueError as e:
                 return self.send_json(400, {'error': str(e)})
         if path != '/api/data':
@@ -789,6 +827,7 @@ class Handler(BaseHTTPRequestHandler):
             write_store(self.pid, store)
         return self.send_json(200, {'rev': store['rev'], 'saved': store['saved']})
 
+    @report_disk_errors
     def do_POST(self):
         path = urlparse(self.path).path
         if not self.host_ok() or not self.same_origin(True) or not self.authorized() or self.read_only(path):
