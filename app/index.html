@@ -1884,7 +1884,13 @@ function saveTx() {
   if (oldReal && stays && amount !== t.amount && amount !== -old.amount)
     return toast(t.gen === old.id || t.copyOf === old.id ? `Diese Buchung ist eine Kopie der Buchung in „${old.acct}“ über ${money(old.amount)}. Ändere den Betrag dort.`
       : `Die Gegenbuchung in „${old.acct}“ ${old.imp ? 'stammt aus einem Import' : 'ist eigenständig erfasst'} und lautet auf ${money(old.amount)}. Der Betrag lässt sich nur ändern, wenn du auch die Art oder das Gegenkonto änderst.`);
+  for (const s of !tr && e.splitOn ? e.splits : []) {
+    const to = (s.category.match(/^\[(.*)\]$/) || [])[1], self = to === e.acct;
+    if (to === undefined || (DB.accounts[to] && !self) || (t && (!self || t.acct === e.acct) && (t.splits || []).some(p => p.transfer === to))) continue;   // alte Daten bleiben speicherbar
+    return toast(self ? `Ein Teil kann nicht auf das eigene Konto „${to}“ umgebucht werden.` : `Das Konto „${to}“ gibt es nicht. In eckigen Klammern steht der Name eines vorhandenen Kontos.`);
+  }
   if (!t) { t = { id: ++DB.seq, imp: null, number: '', cleared: '' }; t.key = 'm' + t.id; DB.tx.push(t); }
+  const was = { acct: t.acct, date: t.date, sides: splitSides(t), own: splitCopies(t) };
   const prevCat = t.category, prevTags = t.tags || [], prevAmount = t.amount;
   const ofSplit = e.id && tr && e.other === t.transfer && e.acct === t.acct ? splitSource(t) : null;   // Konten unverändert: Teil einer Aufteilung
   Object.assign(t, {
@@ -1897,6 +1903,7 @@ function saveTx() {
       return { category: m ? '' : s.category, transfer: m ? m[1] : null, cls: '', memo: s.memo, amount: sign * s.amount };
     }) : []
   });
+  const splitMsg = syncSplitCopies(t, was);
   let note = '';
   if (ofSplit) {
     // Die Gegenseite steht schon als Teil in der aufgeteilten Buchung, eine eigene Gegenbuchung würde den Betrag doppelt buchen
@@ -1932,21 +1939,74 @@ function saveTx() {
   const wasNew = !e.id;
   $('#payeelist').innerHTML = '';
   save(); closeDialog(); render();
-  toast((wasNew ? 'Buchung angelegt.' : 'Buchung gespeichert.') + note + (ruled ? ` Per Regel zugeordnet: ${ruleAction(ruled)}.` : ''), null, ruled ? 8000 : 5000);
+  toast((wasNew ? 'Buchung angelegt.' : 'Buchung gespeichert.') + note + splitMsg() + (ruled ? ` Per Regel zugeordnet: ${ruleAction(ruled)}.` : ''), null, ruled || splitMsg() ? 8000 : 5000);
 }
 /* Erzeugte Gegenbuchungen der Split-Teile: unverknüpft, noch auf dieses Konto gebucht */
 const splitCopies = t => t.splits && t.splits.length ? DB.tx.filter(x => x.gen === t.id && !x.link && x.transfer === t.acct) : [];
+/* Teile einer Aufteilung auf andere Konten, je mit der Buchung, die dort die Gegenseite ist (x, sonst null). Zuerst zählt der gleiche
+   Betrag, danach die bekannte Zugehörigkeit: Den Betrag einer Gegenbuchung kann der Nutzer geändert haben. */
+function splitSides(t) {
+  const sides = (t.splits || []).filter(p => p.transfer && p.transfer !== t.acct).map(p => ({ to: p.transfer, amount: -p.amount, x: null })), used = new Set();
+  if (!sides.length) return sides;
+  const own = splitCopies(t), known = x => x.gen === t.id || x.splitOf === t.id, rank = x => own.includes(x) ? 0 : known(x) ? 1 : 2 + dayDist(x.date, t.date);
+  const cand = DB.tx.filter(x => x !== t && sides.some(p => p.to === x.acct) && !(x.splits || []).length && (known(x)
+    || (!x.link && !x.gen && x.transfer === t.acct && dayDist(x.date, t.date) <= 5 && [null, t].includes(splitSource(x))))).sort((a, b) => rank(a) - rank(b));
+  for (const fits of [(x, p) => x.amount === p.amount, (x, p) => known(x) && x.amount * p.amount > 0, known])
+    for (const p of sides) if (!p.x && (p.x = cand.find(x => !used.has(x) && x.acct === p.to && fits(x, p)) || null)) used.add(p.x);
+  return sides;
+}
+/* Nach dem Speichern einer Aufteilung: Jeder Teil auf ein Konto hat dort genau eine Gegenseite. was ist der Stand vorher.
+   Von Kontor erzeugte Gegenbuchungen werden angelegt, angepasst oder entfernt. Echte (importierte oder selbst erfasste) behalten
+   Datum, Text und Betrag. Bei unveränderten Teilen bleibt auch, was der Nutzer an der erzeugten Gegenbuchung geändert hat.
+   Liefert eine Funktion mit dem Text für die Meldung. */
+function syncSplitCopies(t, was) {
+  const own = new Set(was.own), made = [], fitted = new Set(), taken = [], real = [];
+  const left = was.sides.filter(o => o.x).sort((a, b) => own.has(a.x) - own.has(b.x));   // echte zuerst vergeben, erzeugte lassen sich anpassen
+  const parts = t.splits.filter(p => p.transfer && p.transfer !== t.acct && DB.accounts[p.transfer]).map(p => ({ to: p.transfer, amount: -p.amount, x: null }));
+  const take = find => { for (const p of parts) if (!p.x && (p.x = find(p) || null)) { const i = left.findIndex(o => o.x === p.x); if (i >= 0) left.splice(i, 1); } };
+  const old = f => p => (left.find(o => o.to === p.to && f(o, p)) || {}).x;
+  // Offene Buchung im Zielkonto, die zum Teil passt: nach denselben Regeln wie bei einer einfachen Umbuchung (findCounterpart)
+  const free = p => DB.tx.filter(x => x.acct === p.to && x.amount === p.amount && !x.link && !x.gen && !(x.splits || []).length && dayDist(x.date, t.date) <= 5 && counterpartRank(x, t.acct) <= 2
+    && ![...parts, ...left].some(o => o.x === x) && [null, t].includes(splitSource(x))).sort((a, b) => counterpartRank(a, t.acct) - counterpartRank(b, t.acct) || dayDist(a.date, t.date) - dayDist(b.date, t.date))[0];
+  take(old((o, p) => o.amount === p.amount));
+  take(old((o, p) => o.x.amount === p.amount));
+  take(p => { const x = free(p); if (x && x.transfer !== t.acct) taken.push(x); return x; });
+  take(p => { const x = old(o => own.has(o.x))(p); if (x) { x.amount = p.amount; fitted.add(x); } return x; });
+  take(p => { const x = old(() => true)(p); if (x) real.push(x); return x; });
+  for (const p of parts) if (!p.x) {
+    DB.tx.push(p.x = { id: ++DB.seq, imp: t.imp, key: 'gen|' + t.key + '|' + p.to + '|' + -p.amount, acct: p.to, date: t.date, amount: p.amount,
+      payee: t.payee, memo: t.memo, number: '', cleared: '', category: '', cls: '', transfer: t.acct, splits: [], tags: (t.tags || []).slice(), gen: t.id });
+    made.push(p.x);
+  }
+  for (const x of taken) { x.transfer = t.acct; x.category = ''; delete x.byRule; }
+  for (const { x } of parts) {
+    if (!x.gen && !x.link) x.splitOf = t.id;
+    if (real.includes(x) || made.includes(x) || x.transfer !== was.acct) continue;
+    if (own.has(x) && (t.acct !== was.acct || (x.date === was.date && t.date !== was.date))) fitted.add(x);
+    x.transfer = t.acct; if (own.has(x) && x.date === was.date) x.date = t.date;
+  }
+  const drop = was.own.filter(x => !parts.some(p => p.x === x)); DB.tx = DB.tx.filter(x => !drop.includes(x));
+  real.push(...left.map(o => o.x).filter(x => !own.has(x) && x.transfer === was.acct));
+  const say = (l, one, many) => l.length ? ` ${l.length === 1 ? `Die Gegenbuchung in „${l[0].acct}“ ${one}` : `${l.length} Gegenbuchungen ${many}`}.` : '';
+  return () => say(made, 'wurde angelegt', 'wurden angelegt') + say([...fitted], 'wurde angepasst', 'wurden angepasst') + say(drop, 'wurde entfernt', 'wurden entfernt')
+    + taken.map(x => ` Mit der Buchung vom ${dDE(x.date)} in „${x.acct}“ verknüpft.`).join('')
+    + real.filter(x => !x.link).map(x => ` Achtung: Die Buchung vom ${dDE(x.date)} in „${x.acct}“ über ${money(x.amount)} ist eigenständig und bleibt unverändert.`).join('');
+}
+/* Echte Gegenseite eines Teils von t. Verschwindet t, steht sie wie bei einfachen Umbuchungen (unlinkCounterpart) ohne Zuordnung da. */
+const splitReal = (x, t) => x.splitOf === t.id && !x.gen && !x.link && x.transfer === t.acct;
+const freeSplitReal = x => { x.transfer = null; x.category = ''; delete x.splitOf; };
 function deleteTx(id) {
   const t = DB.tx.find(x => x.id === id); if (!t) return;
   for (const f of (t.files || []).slice()) removeReceipt(t.id, f.id);
   // Eigene Gegenbuchung geht mit, eine importierte oder eigenständig erfasste bleibt ohne Zuordnung stehen
   const freed = unlinkCounterpart(t);
-  const parts = splitCopies(t);
+  const parts = splitCopies(t), loose = freed && freed !== 'deleted' ? [freed] : [];
+  for (const x of DB.tx) if (splitReal(x, t)) { freeSplitReal(x); loose.push(x); }
   DB.tx = DB.tx.filter(x => x !== t && !parts.includes(x));
   save(); closeDialog(); render();
   const n = parts.length + (freed === 'deleted' ? 1 : 0);
   toast((n ? `Buchung und ${n === 1 ? 'Gegenbuchung' : n + ' Gegenbuchungen'} gelöscht.` : 'Buchung gelöscht.')
-    + (freed && freed !== 'deleted' ? ` Die Gegenbuchung in „${freed.acct}“ bleibt und steht jetzt ohne Kategorie da.` : ''), null, freed && freed !== 'deleted' ? 8000 : 5000);
+    + loose.map(x => ` Die Gegenbuchung in „${x.acct}“ bleibt und steht jetzt ohne Kategorie da.`).join(''), null, loose.length ? 8000 : 5000);
 }
 
 function acctForm() {
@@ -3728,6 +3788,7 @@ function undoImport(id) {
   // Verknüpfungen mit entfernten Buchungen lösen, und bei zurückgeholten die, die seither nur noch von einer Seite gelten
   for (const t of DB.tx) {
     if (t.gen && gone.has(t.gen)) delete t.gen;
+    if (gone.has(t.splitOf) && splitReal(t, gone.get(t.splitOf))) freeSplitReal(t);
     if (t.link && (gone.has(t.link) || touched.has(t.id))) {
       const o = byId.get(t.link);
       if (!o || o.link !== t.id) { delete t.link; t.transfer = null; t.category = ''; delete t.byRule; }
@@ -6867,7 +6928,7 @@ function editorClick(t) {
     ED.back = back; return showDialog();
   }
   if (a === 'split') { ED.splitOn = true; ED.splits = [{ category: ED.category, memo: '', amount: ED.amount || 0 }, { category: '', memo: '', amount: 0 }]; showDialog(); }
-  else if (a === 'unsplit') { ED.splitOn = false; ED.category = (ED.splits[0] && ED.splits[0].category) || ''; ED.splits = []; showDialog(); }
+  else if (a === 'unsplit') { ED.splitOn = false; ED.category = (ED.splits.find(s => s.category && !/^\[.*\]$/.test(s.category)) || { category: '' }).category; ED.splits = []; showDialog(); }
   else if (a === 'addsplit') {
     const rest = ED.amount - ED.splits.reduce((s, x) => s + (x.amount || 0), 0);
     ED.splits.push({ category: '', memo: '', amount: rest || 0 }); showDialog();   // Rest mit Vorzeichen, auch ein zu viel verteilter Betrag
