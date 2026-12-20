@@ -87,6 +87,14 @@ def _safe_name(name):
     return name
 
 
+def _source(folder, name):
+    """Verschoben wird nur eine Datei. Ein Ordnername (etwa „Inbox“) nähme sonst den ganzen Ordner mit."""
+    p = os.path.join(folder, name)
+    if os.path.isdir(p):
+        raise ValueError('Das ist ein Ordner, keine Datei')
+    return p
+
+
 def _safe_folder(acct):
     s = re.sub(r'[\\/:*?"<>|\x00-\x1f]', '_', str(acct or '').strip()).strip('. ')
     if not s:
@@ -207,7 +215,7 @@ def pdf_info(box, name):
 
 def to_inbox(name, reason):
     name = _safe_name(name)
-    src = os.path.join(_drop(), name)
+    src = _source(_drop(), name)
     with _FILES_LOCK:
         dst = _unique(os.path.join(_drop(), INBOX, name))
         shutil.move(src, dst)
@@ -222,7 +230,7 @@ def requeue(name):
     name = _safe_name(name)
     with _FILES_LOCK:
         dst = _unique(os.path.join(_drop(), name))
-        shutil.move(os.path.join(_drop(), INBOX, name), dst)
+        shutil.move(_source(os.path.join(_drop(), INBOX), name), dst)
         r = _reasons()
         r.pop(name, None)
         _save_reasons(r)
@@ -242,19 +250,21 @@ def archive(box, name, acct):
     """Datei aus Eingang oder Inbox ins Archiv des Kontos verschieben. Gibt den Pfad relativ zum Archiv zurück."""
     name = _safe_name(name)
     folder = os.path.join(_archive_dir(), _safe_folder(acct))
+    src = _source(_box_dir(box), name)
     os.makedirs(folder, exist_ok=True)
     with _FILES_LOCK:
         dst = _unique(os.path.join(folder, name))
-        shutil.move(os.path.join(_box_dir(box), name), dst)
+        shutil.move(src, dst)
         _forget_reason(box, name)
     return {'path': os.path.relpath(dst, _archive_dir()).replace(os.sep, '/'), 'size': os.path.getsize(dst)}
 
 
 def trash(box, name):
     name = _safe_name(name)
+    src = _source(_box_dir(box), name)
     os.makedirs(_trash_dir(), exist_ok=True)
     with _FILES_LOCK:
-        shutil.move(os.path.join(_box_dir(box), name), _unique(os.path.join(_trash_dir(), name)))
+        shutil.move(src, _unique(os.path.join(_trash_dir(), name)))
         _forget_reason(box, name)
 
 
