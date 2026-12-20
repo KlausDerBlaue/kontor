@@ -2805,7 +2805,7 @@ function loanForm() {
       <label class="field"><span>Stand am</span><input type="date" id="lo-baldate" value="${esc(e.balanceDate)}"></label>` : ''}
       <label class="field"><span>Kreditkonto (aus dem Import)</span><select id="lo-acct"><option value="">keins</option>${Object.keys(DB.accounts).sort((a, b) => a.localeCompare(b, 'de')).map(a => `<option value="${esc(a)}" ${a === e.acct ? 'selected' : ''}>${esc(a)}</option>`).join('')}</select></label>
       ${e.acct ? '' : `<label class="field"><span>Zahlungen erkennen am Text</span><input type="text" id="lo-match" list="payeelist" value="${esc(e.match)}" placeholder="optional"></label>`}
-      ${e.acct ? `<p class="muted field wide">Das Konto „${esc(e.acct)}“ wird hier als Kredit geführt und erscheint nicht mehr bei den Konten. Eingänge auf dem Konto zählen als Raten${ann ? '' : ' bzw. Rückzahlungen'}. ${ann ? 'Trag die Restschuld laut Bank mit Datum ein, dann rechnet der Plan ab diesem Stand.' : ''}</p>` : ''}
+      ${e.acct ? `<p class="muted field wide">Das Konto „${esc(e.acct)}“ wird hier als Kredit geführt und erscheint nicht mehr bei den Konten. ${ann ? 'Eingänge auf dem Konto zählen als Raten.' : e.direction === 'claim' ? 'Abgänge vom Konto zählen als Rückzahlungen, Eingänge als weitere Auszahlungen.' : 'Eingänge auf dem Konto zählen als Rückzahlungen, Abgänge als weitere Auszahlungen.'} ${ann ? 'Trag die Restschuld laut Bank mit Datum ein, dann rechnet der Plan ab diesem Stand.' : ''}</p>` : ''}
       ${e.acct && ann && e.direction !== 'claim' ? `<label class="field"><span>Bank bucht Zinsen selbst, ab</span><input type="date" id="lo-bankint" value="${esc(e.bankInterest)}"></label>
       <p class="muted field wide">Nur ausfüllen, wenn im Kreditkonto eigene Zinsbuchungen stehen. Ohne Datum zählt Kontor diese Zinsen doppelt: gebucht und aus der Rate geschätzt. Trage den Beginn des Zeitraums ein, für den die erste Zinsbuchung gilt, nicht den Tag der Buchung. Bei Jahreszinsen für 2026 ist das der 01.01.2026. Ab diesem Monat zählen nur die gebuchten Zinsen, davor schätzt Kontor.</p>` : ''}
       <label class="field wide"><span>Notiz</span><input type="text" id="lo-note" value="${esc(e.note)}"></label>
@@ -2861,7 +2861,7 @@ function updateLoanPreview() {
   if (!(e.principal > 0)) { el.innerHTML = '<p class="muted">Trage Kreditbetrag, Zins und Rate ein, dann siehst du hier Laufzeit und Zinskosten.</p>'; return; }
   if (e.kind === 'private') {
     const paid = e.extras.reduce((s, x) => s + (x.amount || 0), 0);
-    el.innerHTML = `<p>Noch offen: <b>${money(Math.max(0, e.principal - paid))}</b> von ${money(e.principal)}.</p>`; return;
+    el.innerHTML = `<p>Noch offen: <b>${money(e.acct ? loanInfo(e).balanceToday : Math.max(0, e.principal - paid))}</b> von ${money(e.principal)}.</p>`; return;
   }
   if (Number.isNaN(e.rate)) { el.innerHTML = '<p class="muted">Der Sollzins ist nicht lesbar. Beispiel: 3,45.</p>'; return; }
   if (!(e.payment > 0)) { el.innerHTML = '<p class="muted">Trage die Rate ein oder berechne sie aus der Laufzeit.</p>'; return; }
@@ -2952,11 +2952,17 @@ function loanSchedule(l, sim = {}) {
   const anchored = l.balance != null && l.balanceDate;
   const anchorDate = anchored ? l.balanceDate : l.start, anchorBal = anchored ? l.balance : l.principal;
   const extras = (l.extras || []).filter(e => e.date > anchorDate && e.amount > 0).map(e => Object.assign({}, e));
-  // Privat mit verknüpftem Kreditkonto: Eingänge auf dem Konto sind Rückzahlungen
-  if (l.kind === 'private' && l.acct) for (const t of DB.tx) if (t.acct === l.acct && t.amount > 0 && t.date > anchorDate && !(t.transfer === t.acct)) extras.push({ date: t.date, amount: t.amount, fromAcct: true });
+  // Privat mit verknüpftem Kreditkonto: Was die Schuld senkt, ist eine Rückzahlung, was sie erhöht, eine weitere Auszahlung.
+  // Die Auszahlung des Kredits selbst steht schon im Kreditbetrag: die erste Buchung genau in dieser Höhe, höchstens 5 Tage vom Beginn entfernt.
+  if (l.kind === 'private' && l.acct) {
+    const txs = DB.tx.filter(t => t.acct === l.acct && t.amount && t.transfer !== t.acct).map(t => ({ date: t.date, amount: l.direction === 'claim' ? -t.amount : t.amount })).sort((a, b) => a.date.localeCompare(b.date));
+    const own = txs.find(t => t.amount === -l.principal && Math.abs(daysBetween(l.start, t.date)) <= 5);
+    extras.push(...txs.filter(t => t !== own && t.date > anchorDate));
+  }
   if (sim.once > 0) extras.push({ date: sim.onceDate && sim.onceDate > TODAY ? sim.onceDate : TODAY, amount: sim.once, sim: true });
-  extras.sort((a, b) => a.date.localeCompare(b.date));
-  const payment = sim.newRate > 0 ? sim.newRate : l.payment;
+  extras.sort((a, b) => a.date.localeCompare(b.date) || (b.amount < 0) - (a.amount < 0));   // am selben Tag erst die Auszahlung
+  // Die neue Rate aus dem Rechner gilt erst für Termine nach heute, bis dahin ist der Kredit mit der alten gelaufen
+  const rateAt = date => sim.newRate > 0 && (date > TODAY || !(l.payment > 0)) ? sim.newRate : l.payment;
   // Termine immer vom Anker aus zählen, nicht vom Vortermin: sonst wird aus dem 31. nach dem Februar dauerhaft der 28.
   const rows = []; let bal = anchorBal, k = 1, date = addMonths(anchorDate, per), guard = 0, neverEnds = false;
   const takeExtras = upto => {
@@ -2965,15 +2971,22 @@ function loanSchedule(l, sim = {}) {
       rows.push({ date: e.date, interest: 0, principal: a, extra: true, sim: !!e.sim, balance: bal });
     }
   };
-  if (l.kind === 'private' || !(payment > 0)) {
-    takeExtras('9999-12-31');
-    return { rows, anchorDate, anchorBal, neverEnds: false, noPlan: true, end: null };
+  if (l.kind === 'private' || !(l.payment > 0 || sim.newRate > 0)) {
+    for (const e of extras) {
+      const a = Math.min(e.amount, Math.max(0, bal)); bal -= e.amount;
+      if (a) rows.push({ date: e.date, interest: 0, principal: a, extra: true, sim: !!e.sim, balance: Math.max(0, bal) });
+    }
+    return { rows, before: [], anchorDate, anchorBal, neverEnds: false, noPlan: true, end: null };
   }
   while (bal > 0 && guard++ < 1200) {
+    if (sim.yearly > 0) {   // kein Ratentermin im Dezember (vierteljährlich ab Januar): die jährliche Sondertilgung kommt trotzdem
+      const prev = addMonths(anchorDate, per * (k - 1)), dec = addMonths(prev, 12 - prev.slice(5, 7));
+      if (dec > prev && dec.slice(0, 7) < date.slice(0, 7) && dec > TODAY) { takeExtras(dec); extras.unshift({ date: dec, amount: sim.yearly, sim: true }); }
+    }
     takeExtras(date);
     if (bal <= 0) break;
     const interest = Math.round(bal * r);
-    let princ = payment - interest;
+    let princ = rateAt(date) - interest;
     if (princ <= 0) { neverEnds = true; break; }
     if (princ > bal) princ = bal;
     bal -= princ;
@@ -2984,23 +2997,28 @@ function loanSchedule(l, sim = {}) {
     }
     date = addMonths(anchorDate, per * ++k);
   }
-  const regular = rows.filter(x => !x.extra);
-  return { rows, anchorDate, anchorBal, neverEnds, end: regular.length ? regular[regular.length - 1].date : null };
+  // Vor dem Stichtag der Bank gilt der Plan ab Auszahlung, nur für die Zinsen bis dahin
+  const before = anchored && l.start && l.start < anchorDate ? loanSchedule(Object.assign({}, l, { balance: null })).rows.filter(x => x.date <= anchorDate) : [];
+  const regular = bal > 0 ? rows.filter(x => !x.extra) : rows;   // abgelöst durch eine Sondertilgung: deren Tag ist das Ende
+  return { rows, before, anchorDate, anchorBal, neverEnds, end: regular.length ? regular[regular.length - 1].date : null };
 }
 function loanInfo(l, sim) {
   const s = loanSchedule(l, sim);
   const done = s.rows.filter(x => x.date <= TODAY), rest = s.rows.filter(x => x.date > TODAY);
-  const i = { s };
-  i.balanceToday = done.length ? done[done.length - 1].balance : s.anchorBal;
-  i.interestPaid = done.reduce((a, x) => a + x.interest, 0);
+  const i = { s }, early = s.before.filter(x => x.date <= TODAY);
+  const notYet = l.start > TODAY && s.anchorDate > TODAY;   // noch nicht ausgezahlt
+  i.balanceToday = notYet ? 0 : done.length ? done[done.length - 1].balance : s.anchorBal;
+  i.interestPaid = early.concat(done).reduce((a, x) => a + x.interest, 0);
   i.interestLeft = rest.reduce((a, x) => a + x.interest, 0);
   i.paymentsLeft = rest.filter(x => !x.extra).length;
-  i.repaidPct = l.principal ? Math.max(0, Math.min(100, (1 - i.balanceToday / l.principal) * 100)) : 0;
+  i.added = -done.reduce((a, x) => a + Math.min(0, x.principal), 0);   // privat: weitere Auszahlungen
+  i.lent = notYet ? 0 : l.principal + i.added;
+  i.repaidPct = i.lent ? Math.max(0, Math.min(100, (1 - i.balanceToday / i.lent) * 100)) : 0;
   if (l.fixedUntil) { const f = s.rows.filter(x => x.date <= l.fixedUntil); i.balanceFixed = f.length ? f[f.length - 1].balance : s.anchorBal; }
   const y = TODAY.slice(0, 4);
-  i.interestThisYear = s.rows.filter(x => x.date.startsWith(y)).reduce((a, x) => a + x.interest, 0);
+  i.interestThisYear = s.before.concat(s.rows).filter(x => x.date.startsWith(y)).reduce((a, x) => a + x.interest, 0);
   i.monthlyRate = l.kind === 'private' ? 0 : (l.interval === 'quarterly' ? Math.round(l.payment / 3) : l.payment);
-  if (l.acct) i.payments = DB.tx.filter(t => t.acct === l.acct && t.amount > 0).sort((a, b) => a.date.localeCompare(b.date));
+  if (l.acct) i.payments = DB.tx.filter(t => t.acct === l.acct && (l.kind === 'private' && l.direction === 'claim' ? t.amount < 0 : t.amount > 0)).sort((a, b) => a.date.localeCompare(b.date));
   else if (l.match) {
     const m = l.match.toLowerCase();
     i.payments = DB.tx.filter(t => ((t.payee || '') + ' ' + (t.payeeOrig || '') + ' ' + (t.memo || '')).toLowerCase().includes(m)).sort((a, b) => a.date.localeCompare(b.date));
@@ -3048,9 +3066,9 @@ function wealthCtx(estimate) {
     }
     return scan;
   };
-  /* Zinsen eines Monats: aus dem Tilgungsplan, vor dessen Beginn geschätzt aus Restschuld × Zinssatz / 12 */
+  /* Zinsen eines Monats: aus dem Tilgungsplan, mit Kreditkonto vor dem Stichtag der Bank geschätzt aus Restschuld × Zinssatz / 12 */
   const monthZ = (l, mo, date) => {
-    if (!plans.has(l.id)) { const m = {}; try { for (const r of loanSchedule(l).rows) if (!r.extra) m[r.date.slice(0, 7)] = (m[r.date.slice(0, 7)] || 0) + r.interest; } catch (e) { } plans.set(l.id, m); }
+    if (!plans.has(l.id)) { const m = {}; try { const s = loanSchedule(l); for (const r of l.acct ? s.rows : s.before.concat(s.rows)) if (!r.extra) m[r.date.slice(0, 7)] = (m[r.date.slice(0, 7)] || 0) + r.interest; } catch (e) { } plans.set(l.id, m); }
     const z = plans.get(l.id)[mo];
     if (z != null) return z;
     const debt = l.acct ? Math.max(0, -balance(l.acct, date)) : (l.balance != null && l.balanceDate && date >= l.balanceDate ? l.balance : l.principal) || 0;
@@ -3130,8 +3148,10 @@ function acctToLoan(name) {
   const ins = txs.filter(t => t.amount > 0).map(t => t.amount).sort((x, y) => x - y);
   const rate = ins.length ? ins[Math.floor(ins.length / 2)] : 0;
   const inst = DB.institutes[a.institute];
+  // Kreditbetrag ist der höchste Schuldenstand, die heutige Schuld steht als Restschuld mit Datum dabei. Sonst zählten die bisherigen Raten noch einmal
+  let bal = a.opening || 0, low = bal; for (const t of txs) if (t.date <= TODAY) low = Math.min(low, bal += t.amount);
   openLoan(null, { name, lender: inst ? inst.name : '', acct: name, payment: rate, start: txs.length ? txs[0].date : TODAY,
-    principal: Math.abs(Math.min(0, balance(name))) || 0, balanceDate: TODAY, note: 'Aus Konto „' + name + '“ verschoben' });
+    principal: Math.max(0, -low), balance: low < 0 ? Math.max(0, -bal) : null, balanceDate: TODAY, note: 'Aus Konto „' + name + '“ verschoben' });
 }
 
 /* ---------- CSV-Export ----------
@@ -3201,7 +3221,7 @@ function buildExport(o) {
     for (const l of DB.loans) {
       const s = loanSchedule(l);
       rows.push([l.name, D(s.anchorDate), l.balance != null && l.balanceDate ? 'Restschuld laut Bank' : 'Auszahlung', C(0), C(0), C(s.anchorBal)]);
-      for (const r of s.rows) rows.push([l.name, D(r.date), r.extra ? (l.kind === 'private' ? 'Rückzahlung' : 'Sondertilgung') : 'Rate', C(r.interest), C(r.principal), C(r.balance)]);
+      for (const r of s.rows) rows.push([l.name, D(r.date), r.extra ? (l.kind === 'private' ? (r.principal < 0 ? 'Auszahlung' : 'Rückzahlung') : 'Sondertilgung') : 'Rate', C(r.interest), C(r.principal), C(r.balance)]);
     }
     return { name: 'tilgungsplaene', head, rows };
   }
@@ -5723,7 +5743,7 @@ function simPanel(l, base) {
     const saved = bi.interestLeft - s.interestLeft, months = (bi.paymentsLeft - s.paymentsLeft) * (l.interval === 'quarterly' ? 3 : 1);
     const warn = [];
     if (yearlyLimit && (sm.once > yearlyLimit || sm.yearly > yearlyLimit)) warn.push(`Dein Vertrag erlaubt laut Angabe ${l.extraPct} % Sondertilgung pro Jahr, also ${money(yearlyLimit)}.`);
-    if (sm.newRate > 0 && sm.newRate <= Math.round(bi.balanceToday * (l.rate / 100 / 12))) warn.push('Die neue Rate deckt nicht einmal die Zinsen.');
+    if (sm.newRate > 0 && sm.newRate <= Math.round((bi.lent ? bi.balanceToday : l.principal) * (l.rate / 100 / 12))) warn.push('Die neue Rate deckt nicht einmal die Zinsen.');
     result = `<div class="sim-result">
         <div class="kpi"><div class="label">Zinsersparnis</div><div class="value num pos">${money(saved)}</div></div>
         <div class="kpi"><div class="label">Früher schuldenfrei</div><div class="value num">${months > 0 ? (months >= 12 ? Math.floor(months / 12) + ' J. ' : '') + (months % 12 ? months % 12 + ' Mon.' : '') : '–'}</div></div>
@@ -5760,7 +5780,8 @@ function loanPanel(l) {
     if (l.fixedUntil) facts.push([`Restschuld am ${dDE(l.fixedUntil)}`, money(i.balanceFixed)]);
   } else {
     facts.push(['Ursprünglich', money(l.principal)]);
-    facts.push(['Zurückgezahlt', money(l.principal - i.balanceToday)]);
+    if (i.added) facts.push(['Weitere Auszahlungen', money(i.added)]);
+    facts.push(['Zurückgezahlt', money(i.lent - i.balanceToday)]);
   }
   const fixedSoon = l.fixedUntil && l.fixedUntil > TODAY && daysBetween(TODAY, l.fixedUntil) < 730;
   return `<div class="panel loan">
@@ -5768,7 +5789,7 @@ function loanPanel(l) {
       <div class="row">${claim ? '<span class="chip ok">mir geschuldet</span>' : ''}${l.kind === 'private' ? '<span class="chip">privat</span>' : ''}${fixedSoon ? `<span class="chip warn">Zinsbindung endet ${dDE(l.fixedUntil)}</span>` : ''}
         <button class="icon" data-loanedit="${esc(l.id)}" aria-label="${esc(l.name)} bearbeiten">✎</button></div></div>
     <div class="progress" title="${i.repaidPct.toFixed(1)} % getilgt"><span style="width:${i.repaidPct.toFixed(1)}%"></span></div>
-    <p class="muted">${i.repaidPct.toFixed(0)} % von ${money(l.principal)} ${claim ? 'zurückbekommen' : 'getilgt'}${i.payments.length ? ` · ${i.payments.length} passende Buchungen, letzte am ${dDE(i.payments[i.payments.length - 1].date)}` : ''}</p>
+    <p class="muted">${l.start > TODAY && !i.lent ? `Auszahlung am ${dDE(l.start)}` : `${i.repaidPct.toFixed(0)} % von ${money(i.lent)} ${claim ? 'zurückbekommen' : 'getilgt'}`}${i.payments.length ? ` · ${i.payments.length} passende Buchungen, letzte am ${dDE(i.payments[i.payments.length - 1].date)}` : ''}</p>
     <dl class="facts">${facts.map(([k, v]) => `<div><dt>${k}</dt><dd class="num">${v}</dd></div>`).join('')}</dl>
     ${fixedSoon ? `<p class="notice">Die Zinsbindung endet in ${Math.round(daysBetween(TODAY, l.fixedUntil) / 30)} Monaten. Dann sind noch ${money(i.balanceFixed)} offen. Ein Forward-Darlehen lässt sich oft schon bis zu 5 Jahre vorher abschließen.</p>` : ''}
     ${l.note ? `<p class="muted">${esc(l.note)}</p>` : ''}
