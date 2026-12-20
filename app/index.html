@@ -1173,6 +1173,9 @@ function ensureModel(d) {
     for (const t of list) if (!t.sec && t.category === 'Saveback' && byName[t.payee]) t.sec = { isin: byName[t.payee], name: t.payee, shares: null, price: null };
     d.secV1 = true;
   }
+  // Korrigierte Stückzahlen bis 0.16.2 sind eine Zahl ohne Datum: gilt ab jetzt als Stand nach der letzten Buchung des Wertpapiers
+  for (const [isin, s] of Object.entries(d.securities || {})) for (const [k, n] of Object.entries(s.fix || {})) if (typeof n === 'number')
+    s.fix[k] = { n, date: d.tx.filter(t => t.acct === k && t.sec && t.sec.isin === isin).reduce((m, t) => t.date > m ? t.date : m, '') || TODAY, seq: d.seq };
   // Abgleich: erzeugte Gegenbuchungen gegen echte Buchungen im selben Konto tauschen
   if (d.autoDedupe !== false && d.tx.some(x => x.gen)) {
     const snap = JSON.stringify(d.tx), mark = importMark(d), n = dedupeTransfers(d);
@@ -3919,11 +3922,11 @@ function undoImport(id) {
       if (!x.before && JSON.stringify(cur) === x.after) { delete DB.securities[x.isin]; continue; }
       if (JSON.stringify(cur.name) === JSON.stringify(aft.name)) { if (bef.name === undefined) delete cur.name; else cur.name = bef.name; }
       // Stückzahl-Angleichung je Depot: nur die Einträge zurück, die der Import gesetzt hat und die seither unverändert sind
-      const fa = aft.fix || {}, fb = bef.fix || {};
+      const fa = aft.fix || {}, fb = bef.fix || {}, same = (a, b) => JSON.stringify(a) === JSON.stringify(b) || (typeof a === 'number' && !!b && b.n === a && b.cost == null);   // Zahl: Journal bis 0.16.2
       for (const d of new Set([...Object.keys(fa), ...Object.keys(fb)])) {
-        if (fa[d] === fb[d]) continue;
+        if (same(fa[d], fb[d])) continue;
         const now = (cur.fix || {})[d];
-        if (now !== fa[d]) { out.kept++; continue; }
+        if (!same(fa[d], now)) { out.kept++; continue; }
         if (fb[d] === undefined) delete cur.fix[d]; else (cur.fix = cur.fix || {})[d] = fb[d];
       }
       if (cur.fix && !Object.keys(cur.fix).length && !bef.fix) delete cur.fix;
@@ -4143,26 +4146,34 @@ function holdingsState(st) {
 /* Was beim Übernehmen je Position passiert */
 function holdPlan(st) {
   const h = st.hold, acct = h.acct === '__new' ? null : h.acct, have = acct ? depotPositions(acct) : [];
+  // Nicht mehr in der Übersicht: ausbuchen, außer es gibt Buchungen oder einen Stand nach dem Stichtag
+  const gone = have.filter(x => x.open && x.held > 1e-9 && x.last <= h.date && !(x.fixDate > h.date) && !h.pos.some(p => p.isin === x.isin))
+    .map(x => ({ act: 'gone', isin: x.isin, name: x.name, shares: 0, had: x.held, cost: 0, price: null, value: null }));
   return h.pos.map(p => {
-    const cur = have.find(x => x.isin === p.isin && x.open);
-    if (!cur) return Object.assign({ act: 'new' }, p);
+    const cur = have.find(x => x.isin === p.isin);
+    if (!cur || !(cur.open || cur.fixDate >= h.date)) return Object.assign({ act: 'new', clear: !cur || !cur.fixDate }, p);
     if (Math.abs(cur.held - p.shares) < 1e-6) return Object.assign({ act: 'same', had: cur.held }, p);
-    return Object.assign({ act: 'fix', had: cur.held }, p);
-  });
+    // Kontor kennt schon einen neueren Stand (Korrektur oder Anfangsbestand nach dem Stichtag): Der gilt weiter
+    if (cur.fixDate > h.date || DB.tx.some(t => t.acct === acct && t.sec && t.sec.isin === p.isin && t.date > h.date && /^hold\|/.test(t.key || ''))) return Object.assign({ act: 'newer', had: cur.held }, p);
+    // Einstand am Stichtag laut Datei. Fehlt er dort: Zugang zum Kurs der Datei, Abgang anteilig; sonst gilt der aus den Buchungen
+    const held = cur.held > 0 ? cur.held : 0, base = held ? cur.cost : 0;
+    const cost = !p.shares ? 0 : !p.costUnknown ? p.cost : cur.last > h.date ? null : p.shares < held ? Math.round(base * p.shares / held) : p.price != null ? base + Math.round((p.shares - held) * p.price * 100) : null;
+    return Object.assign({ act: 'fix', had: cur.held, newCost: cost }, p);
+  }).concat(gone);
 }
 function holdPanel() {
   const st = UI.csv, h = st.hold, plan = holdPlan(st);
   const accts = Object.values(DB.accounts).filter(a => !loanOfAcct(a.name)).sort((a, b) => a.name.localeCompare(b.name, 'de'));
-  const label = { new: 'wird eingebucht', fix: 'Stückzahl angleichen', same: 'stimmt' };
+  const label = { new: 'wird eingebucht', fix: 'Stückzahl angleichen', same: 'stimmt', gone: 'fehlt in der Datei, wird ausgebucht', newer: 'neuerer Stand vorhanden, bleibt' };
   return `<div class="panel csvflow">
     <div class="row spread"><h2>Depotbestand importieren</h2><span class="chip ok">Depotübersicht erkannt</span></div>
     <p class="muted">Die Datei enthält den Bestand am ${dDE(h.date)}${h.number ? ` für Depot ${esc(h.number)}` : ''}, keine Käufe oder Verkäufe. Neue Positionen werden zum Einstandswert als Anfangsbestand eingebucht, das zählt nicht als Ausgabe.</p>
     <div class="form"><label class="field"><span>Depot in der App</span><select id="hold-acct">${accts.map(a => `<option value="${esc(a.name)}" ${a.name === h.acct ? 'selected' : ''}>${esc(a.name)} · ${esc(acctType(a.type))}</option>`).join('')}<option value="__new" ${h.acct === '__new' ? 'selected' : ''}>＋ Neues Depot anlegen</option></select></label>
       ${h.acct === '__new' ? `<label class="field"><span>Name des neuen Depots</span><input type="text" id="hold-name" value="${esc(h.newName)}"></label>` : ''}</div>
     <div class="table-wrap"><table><thead><tr><th>Wertpapier</th><th class="r">Stück</th><th class="r">Einstand</th><th class="r">Kurs</th><th class="r">Kurswert</th><th>Aktion</th></tr></thead><tbody>
-      ${plan.map(p => `<tr><td><b>${esc(p.name)}</b><span class="sub num">${esc(p.isin)}</span></td><td class="r num">${fmtShares(p.shares)}${p.act === 'fix' ? `<span class="sub">in der App ${fmtShares(p.had)}</span>` : ''}</td>
-        <td class="r num">${money(p.cost)}${p.costUnknown ? '<span class="sub warn-t">Einstand fehlt, Kurswert genommen</span>' : ''}</td><td class="r num">${p.price != null ? fmtPrice(p.price) : '–'}</td><td class="r num">${p.value != null ? money(p.value) : '–'}</td>
-        <td><span class="chip ${p.act === 'same' ? 'ok' : p.act === 'fix' ? 'warn' : ''}">${label[p.act]}</span></td></tr>`).join('')}
+      ${plan.map(p => `<tr><td><b>${esc(p.name)}</b><span class="sub num">${esc(p.isin)}</span></td><td class="r num">${fmtShares(p.shares)}${['fix', 'gone', 'newer'].includes(p.act) ? `<span class="sub">in der App ${fmtShares(p.had)}</span>` : ''}</td>
+        <td class="r num">${p.act === 'fix' && p.costUnknown ? `${p.newCost != null ? money(p.newCost) : '–'}<span class="sub warn-t">Einstand fehlt, aus dem bisherigen gerechnet</span>` : money(p.cost) + (p.costUnknown ? '<span class="sub warn-t">Einstand fehlt, Kurswert genommen</span>' : '')}</td><td class="r num">${p.price != null ? fmtPrice(p.price) : '–'}</td><td class="r num">${p.value != null ? money(p.value) : '–'}</td>
+        <td><span class="chip ${p.act === 'same' ? 'ok' : p.act === 'fix' || p.act === 'gone' ? 'warn' : ''}">${label[p.act]}</span></td></tr>`).join('')}
     </tbody></table></div>
     <label class="row"><input type="checkbox" id="csv-archive" ${st.archive !== false ? 'checked' : ''}> <span>Datei beim Depot bei den Kontoauszügen ablegen</span></label>
     <div class="row"><button class="primary" id="hold-go">Übernehmen</button><button id="csv-cancel">Abbrechen</button></div></div>`;
@@ -4177,7 +4188,7 @@ async function commitHold(stArg, opts = {}) {
     ensureInstitutes(DB); acct = name;
   }
   const plan = holdPlan(Object.assign({}, st, { hold: Object.assign({}, h, { acct }) })), impId = newImpId();
-  let nNew = 0, nFix = 0;
+  let nNew = 0, nFix = 0, nGone = 0;
   DB.securities = DB.securities || {};
   for (const p of plan) {
     const s = DB.securities[p.isin] || (DB.securities[p.isin] = {});
@@ -4186,9 +4197,10 @@ async function commitHold(stArg, opts = {}) {
       DB.tx.push({ id: ++DB.seq, imp: impId, key: `hold|${acct}|${p.isin}|${h.date}`, acct, date: h.date, amount: p.cost, payee: p.name,
         memo: `Anfangsbestand ${fmtShares(p.shares)} Stück laut Depotübersicht${p.costUnknown ? ', Einstand unbekannt (Kurswert)' : ''}`, number: '', cleared: '', category: '', cls: '',
         transfer: acct, splits: [], tags: [], sec: { isin: p.isin, name: p.name, shares: p.shares, price: p.shares ? p.cost / 100 / p.shares : null } });
-      if (s.fix) delete s.fix[acct];
+      if (s.fix && p.clear) delete s.fix[acct];
       nNew++;
-    } else if (p.act === 'fix') { s.fix = s.fix || {}; s.fix[acct] = p.shares; nFix++; }
+    } else if (p.act === 'fix') { s.fix = s.fix || {}; s.fix[acct] = Object.assign({ n: p.shares, date: h.date }, p.newCost != null ? { cost: p.newCost } : {}); nFix++; }
+    else if (p.act === 'gone') { s.fix = s.fix || {}; s.fix[acct] = { n: 0, date: h.date, cost: 0 }; nGone++; }
     // Kurs aus der Datei, wenn keiner da ist oder er älter ist
     if (p.price != null && (!s.fetched || s.fetched.slice(0, 10) < h.date)) { s.quote = { price: p.price, currency: 'EUR', time: h.date + 'T12:00:00', market: p.market || 'laut Depotübersicht', changePct: null }; s.fetched = h.date + 'T12:00:00'; }
   }
@@ -4197,7 +4209,7 @@ async function commitHold(stArg, opts = {}) {
   save();
   await archiveImported(st, acct);
   if (UI.csv === st) UI.csv = null; save();
-  const msg = `Depotbestand „${acct}“ vom ${dDE(h.date)}: ${nNew} Positionen eingebucht${nFix ? `, ${nFix} Stückzahlen angeglichen` : ''}, ${plan.length - nNew - nFix} unverändert.`;
+  const msg = `Depotbestand „${acct}“ vom ${dDE(h.date)}: ${nNew} Positionen eingebucht${nFix ? `, ${nFix} Stückzahlen angeglichen` : ''}${nGone ? `, ${nGone} ausgebucht` : ''}, ${plan.length - nNew - nFix - nGone} unverändert.`;
   if (opts.auto) return msg;
   if (nextCsv()) { toast(msg + ' Weiter mit der nächsten Datei.', null, 9000); return; }
   location.hash = 'depot'; render(); toast(msg, null, 9000);
@@ -5940,30 +5952,38 @@ function deadlineChip(c, i) {
 /* ---------- Depot: Positionen je Wertpapier mit aktuellem Kurs ----------
    Bestand und Einstand nach Durchschnittskosten aus den Depotbuchungen mit Wertpapierangabe (t.sec).
    Saveback hat keine Stückzahl: der Betrag zählt zum Einstand, die Stückzahl kann von Hand korrigiert werden.
+   Eine Korrektur ist ein Stand mit Datum: sec.fix[Depot] = { n, date, seq?, cost? } heißt, an diesem Tag waren es n Stück (Einstand
+   cost, wenn bekannt). Buchungen danach zählen weiter. Bei einer Eingabe von Hand zählen auch die, die am selben Tag erst später dazukommen
+   (Kennung über seq), eine Depotübersicht gilt für den ganzen Stichtag.
    Kurse holt der Server (onvista, nur die ISIN wird übertragen) und legt sie in DB.securities ab. */
+const secFix = (isin, acct) => { const f = (((DB.securities || {})[isin] || {}).fix || {})[acct]; return f == null ? null : typeof f === 'object' ? f : { n: f }; };   // Zahl: bis 0.16.2, gilt für alle Buchungen
 const isDepot = a => !!a && (a.type === 'Port' || a.type === 'Invst');
 const fmtShares = n => (n || 0).toLocaleString('de-DE', { maximumFractionDigits: 6 });
 const fmtPrice = (p, cur = 'EUR') => { try { return new Intl.NumberFormat('de-DE', { style: 'currency', currency: cur || 'EUR', minimumFractionDigits: 2, maximumFractionDigits: 4 }).format(p); } catch (e) { return p + ' ' + cur; } };
 function depotPositions(acct) {
-  const pos = {};
+  const pos = {}, fixed = new Set();
+  const setFix = (p, f) => { fixed.add(p.isin); p.q = f.n; p.unknown = 0; if (f.cost != null) p.cost = f.cost; };
   for (const t of DB.tx.filter(t => t.acct === acct && t.sec && t.sec.isin).sort((a, b) => a.date.localeCompare(b.date) || a.id - b.id)) {
-    const s = t.sec, p = pos[s.isin] || (pos[s.isin] = { isin: s.isin, name: s.name || s.isin, shares: 0, cost: 0, realized: 0, unknown: 0, n: 0, first: t.date, last: t.date });
+    const s = t.sec, p = pos[s.isin] || (pos[s.isin] = { isin: s.isin, name: s.name || s.isin, shares: 0, q: 0, cost: 0, realized: 0, unknown: 0, n: 0, first: t.date, last: t.date });
+    const f = secFix(s.isin, acct);
+    if (f && f.date && !fixed.has(s.isin) && (t.date > f.date || (t.date === f.date && f.seq != null && t.id > f.seq))) setFix(p, f);
     p.last = t.date; p.n++; if (s.name) p.name = s.name;
     if (s.shares == null) { p.cost += t.amount; p.unknown += t.amount; continue; }
-    if (s.shares > 0) { p.shares += s.shares; p.cost += t.amount; continue; }
-    const sold = -s.shares, part = p.shares > 0 ? Math.min(1, sold / p.shares) : 1, costOut = Math.round(p.cost * part);
-    p.realized += -t.amount - costOut; p.shares = Math.max(0, p.shares - sold); p.cost -= costOut;
-    if (p.shares < 1e-6) { p.shares = 0; p.cost = 0; p.unknown = 0; }
+    if (s.shares > 0) { p.shares += s.shares; p.q += s.shares; p.cost += t.amount; continue; }
+    const sold = -s.shares, part = p.q > 0 ? Math.min(1, sold / p.q) : 1, costOut = Math.round(p.cost * part);
+    p.realized += -t.amount - costOut; p.shares = Math.max(0, p.shares - sold); p.q = Math.max(0, p.q - sold); p.cost -= costOut;
+    if (p.shares < 1e-6) p.shares = 0;
+    if (p.q < 1e-6) { p.q = 0; p.cost = 0; p.unknown = 0; }
   }
   return Object.values(pos).map(p => {
-    const sec = (DB.securities || {})[p.isin] || {}, fix = sec.fix && sec.fix[acct], q = sec.quote;
-    p.fix = fix != null ? fix : null;
-    p.held = p.fix != null ? p.fix : p.shares;
+    const f = secFix(p.isin, acct), q = ((DB.securities || {})[p.isin] || {}).quote;
+    if (f && !fixed.has(p.isin)) setFix(p, f);
+    p.fix = f ? f.n : null; p.fixDate = f && f.date || null;
+    p.held = p.q;
     p.open = p.held > 1e-9 || p.cost > 0;
     p.quote = q && q.price != null ? q : null;
     if (p.quote && p.quote.currency === 'EUR') {
-      p.value = Math.round(p.held * p.quote.price * 100);
-      if (p.fix == null && p.unknown) p.value += p.unknown;     // Saveback ohne Stückzahl: zum Einstand
+      p.value = Math.round(p.held * p.quote.price * 100) + p.unknown;     // Saveback ohne Stückzahl: zum Einstand
       p.gain = p.value - p.cost;
     } else { p.value = null; p.gain = null; }
     return p;
@@ -6076,10 +6096,10 @@ Views.depot = () => {
       const tot = { cost: open.reduce((s, p) => s + p.cost, 0), value: open.reduce((s, p) => s + (p.value ?? p.cost), 0), known: open.every(p => p.value != null) };
       const realized = all.reduce((s, p) => s + p.realized, 0);
       const row = p => {
-        const q = p.quote, avg = p.fix != null ? (p.held > 0 ? p.cost / 100 / p.held : null) : (p.shares > 0 ? (p.cost - p.unknown) / 100 / p.shares : null);
+        const q = p.quote, avg = p.held > 0 ? (p.cost - p.unknown) / 100 / p.held : null;
         return `<tr><td><b>${esc(p.name)}</b><span class="sub num">${esc(p.isin)}</span></td>
           <td class="r"><input type="text" class="num shares" inputmode="decimal" data-secfix="${esc(p.isin)}" data-acct="${esc(a.name)}" value="${fmtShares(p.held)}" aria-label="Stück ${esc(p.name)}" title="Stückzahl laut Depot. Leer lassen = aus den Buchungen berechnet.">
-            ${p.fix != null ? `<span class="sub">korrigiert, berechnet ${fmtShares(p.shares)}</span>` : p.unknown ? `<span class="sub warn-t" title="Saveback ohne Stückzahl in der Datei">+ Saveback ${money(p.unknown)}</span>` : ''}</td>
+            ${p.fix != null ? `<span class="sub">korrigiert, berechnet ${fmtShares(p.shares)}</span>` : ''}${p.unknown ? `<span class="sub warn-t" title="Saveback ohne Stückzahl in der Datei">+ Saveback ${money(p.unknown)}</span>` : ''}</td>
           <td class="r num">${money(p.cost)}${avg ? `<span class="sub">Ø ${fmtPrice(avg)}</span>` : ''}</td>
           <td class="r num">${q ? `${fmtPrice(q.price, q.currency)}<span class="sub ${q.changePct > 0 ? 'pos' : q.changePct < 0 ? 'neg' : ''}" title="${esc(q.market)}, ${q.time ? new Date(q.time).toLocaleString('de-DE', { dateStyle: 'short', timeStyle: 'short' }) : ''}">${q.changePct != null ? (q.changePct > 0 ? '+' : '') + q.changePct.toLocaleString('de-DE', { maximumFractionDigits: 2 }) + ' % heute' : esc(q.market)}</span>` : '<span class="muted">–</span>'}</td>
           <td class="r num">${p.value != null ? money(p.value) : '<span class="muted">–</span>'}</td>
@@ -6095,7 +6115,7 @@ Views.depot = () => {
         ${closed.length ? `<details class="sub-panel"><summary>Verkaufte Positionen (${closed.length}), realisiert ${money(realized)}</summary>
           <div class="table-wrap"><table><tbody>${closed.map(p => `<tr><td><b>${esc(p.name)}</b><span class="sub num">${esc(p.isin)}</span></td><td class="muted">${dDE(p.first)} – ${dDE(p.last)}</td><td class="r num ${moneyCls(p.realized)}">${money(p.realized)}</td>
             <td class="r"><button class="icon" data-secbook="${esc(p.isin)}" data-acct="${esc(a.name)}" title="Buchungen zu diesem Wertpapier" aria-label="Buchungen ${esc(p.name)}">☰</button></td></tr>`).join('')}</tbody></table></div></details>` : ''}
-        ${open.some(p => p.unknown && p.fix == null) ? '<p class="muted">Bei Saveback steht in der Datei keine Stückzahl. Trag bei diesen Positionen die Stückzahl aus der Trade-Republic-App ein, dann stimmt der Wert genau.</p>' : ''}
+        ${open.some(p => p.unknown) ? '<p class="muted">Bei Saveback steht in der Datei keine Stückzahl. Trag bei diesen Positionen die Stückzahl aus der Trade-Republic-App ein, dann stimmt der Wert genau.</p>' : ''}
       </div>`;
     }).join('')
     + '<p class="muted">Einstand nach Durchschnittskosten, ohne Gebühren. Kurse über onvista, bevorzugt vom Handelsplatz LS Exchange. Dafür wird nur die ISIN übertragen.</p>';
@@ -6814,7 +6834,7 @@ document.addEventListener('change', e => {
   else if (t.id === 'stmt-acct') UI.stmtAcct = t.value;
   else if (t.dataset.stmtperiod) { const s = DB.statements.find(x => x.id === t.dataset.stmtperiod); if (s) { s.period = t.value; save(); } }
   else if (t.id === 'csv-acct') { UI.csv.acct = t.value; UI.csv.fixOpen = false; UI.csv.replace = false; render(); }
-  else if (t.dataset.secfix) { const v = t.value.trim(), s = (DB.securities = DB.securities || {})[t.dataset.secfix] || (DB.securities[t.dataset.secfix] = {}); s.fix = s.fix || {}; let n = null; if (v) { n = parseFloat(v.replace(/\./g, '').replace(',', '.')); if (!(n >= 0)) { toast('Bitte eine Zahl eingeben, z. B. 12,5.'); return render(); } } const calc = (depotPositions(t.dataset.acct).find(p => p.isin === t.dataset.secfix) || {}).shares; if (n == null || (calc != null && Math.abs(n - calc) < 1e-9)) delete s.fix[t.dataset.acct]; else s.fix[t.dataset.acct] = n; save(); render(); }
+  else if (t.dataset.secfix) { const v = t.value.trim(), s = (DB.securities = DB.securities || {})[t.dataset.secfix] || (DB.securities[t.dataset.secfix] = {}); s.fix = s.fix || {}; let n = null; if (v) { n = parseFloat(v.replace(/\./g, '').replace(',', '.')); if (!(n >= 0)) { toast('Bitte eine Zahl eingeben, z. B. 12,5.'); return render(); } } const p = depotPositions(t.dataset.acct).find(p => p.isin === t.dataset.secfix) || {}, calc = p.shares, old = secFix(t.dataset.secfix, t.dataset.acct); if (n == null || (calc != null && Math.abs(n - calc) < 1e-9)) delete s.fix[t.dataset.acct]; else s.fix[t.dataset.acct] = Object.assign({ n, date: p.last > TODAY ? p.last : TODAY, seq: DB.seq }, old && old.cost != null ? { cost: p.cost } : {}); save(); render(); }
   else if (t.id === 'tr-cash' || t.id === 'tr-depot') { UI.csv.tr[t.id.slice(3)] = t.value; render(); }
   else if (t.id === 'tr-cashname') { UI.csv.tr.cashName = t.value; render(); }
   else if (t.id === 'pp-acct') { UI.csv.pp.acct = t.value; render(); }
