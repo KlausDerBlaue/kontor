@@ -12,12 +12,12 @@ Umgebungsvariablen:
                     danach kann die Variable leer bleiben (Passwort ändern in Kontor unter Einstellungen)
   APP_PASSWORD_HASH statt Klartext ein fertiger Hash (python app.py hash erzeugt ihn)
   FINTS_PRODUCT_ID  bei der Deutschen Kreditwirtschaft registrierte Produkt-ID
-  BACKUP_KEEP       Anzahl stündlicher Sicherungen (Standard 72)
-  BACKUP_DAYS       Anzahl täglicher Sicherungen (Standard 30)
+  BACKUP_KEEP       Anzahl stündlicher Sicherungen (Standard 72, 0 = alle behalten)
+  BACKUP_DAYS       Anzahl täglicher Sicherungen (Standard 30, 0 = alle behalten)
   ALLOWED_HOSTS     zusätzliche Hostnamen (z. B. hinter einem Reverse Proxy), kommagetrennt
 
-Anmeldung per Browser-Dialog (Benutzername beliebig). Passwort vergessen: DATA_DIR/auth.json löschen
-und APP_PASSWORD neu setzen.
+Anmeldung per Browser-Dialog (Benutzername beliebig). Passwort vergessen: DATA_DIR/auth.json löschen,
+APP_PASSWORD neu setzen und APP_PASSWORD_HASH leeren (der Hash hat Vorrang).
 Zugriff aus anderen Netzen (z. B. VPN) regelt DATA_DIR/access.json: voll, nur lesen oder gesperrt.
 Ohne Passwort sind Adressen aus dem Internet gesperrt, außer sie sind dort als Heimnetz eingetragen.
 Ist auth.json vorhanden, aber nicht lesbar, bleibt Kontor gesperrt, bis sie repariert oder gelöscht ist.
@@ -405,6 +405,8 @@ def load_auth():
         return
     if PASSWORD_HASH:
         AUTH['hash'] = PASSWORD_HASH
+        if PASSWORD:
+            log('Hinweis: APP_PASSWORD wird ignoriert, APP_PASSWORD_HASH hat Vorrang. Soll APP_PASSWORD gelten, APP_PASSWORD_HASH leeren und neu starten.')
     elif PASSWORD:
         set_password_hash(make_hash(PASSWORD))
         log('Passwort aus APP_PASSWORD als Hash gespeichert. Die Variable kann jetzt in der Unraid-Vorlage geleert werden.')
@@ -904,7 +906,7 @@ class Handler(BaseHTTPRequestHandler):
         body = dict(body)
         remember, use_saved = bool(body.pop('remember', False)), bool(body.pop('useSaved', False))
         ident = tuple(str(body.get(k) or '').strip() for k in ('blz', 'login', 'customer'))
-        folder, slot, pw = pdir(self.pid), self.slot(), self.pw
+        folder, slot, pw, scope = pdir(self.pid), self.slot(), self.pw, self.scope
         pin = None
         if use_saved and not body.get('pin'):
             pin = vault.load(folder, slot, pw, *ident) if pw and vault.available() else None
@@ -916,7 +918,10 @@ class Handler(BaseHTTPRequestHandler):
                                                      'Daraus wird der Schlüssel abgeleitet. Einstellungen → Sicherheit.'})
             if not vault.available():
                 return self.send_json(400, {'error': 'Im Container fehlt die Bibliothek „cryptography“ zum Verschlüsseln.'})
-        on_ok = (lambda p: vault.store(folder, slot, pw, *ident, p)) if remember and body.get('pin') else None
+
+        def valid():   # gilt das Passwort der Anmeldung am Ende des Abrufs noch?
+            return password_ok(pw, PROFILES.get(scope, {}).get('hash', '') if scope else None)
+        on_ok = (lambda p: vault.store(folder, slot, pw, *ident, p, valid)) if remember and body.get('pin') else None
 
         def on_fail(message, codes):
             if use_saved and (codes & {'9930', '9931', '9941', '9942'} or 'PIN' in message or 'Anmeldung abgelehnt' in message):
@@ -1024,7 +1029,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(500, {'error': 'Das Passwort ließ sich nicht speichern, es bleibt beim bisherigen Stand. '
                                                  'Ist der Datenordner voll oder schreibgeschützt?'})
         for pid in list(PROFILES):
-            vault.rekey(pdir(pid), 'main', old, new)
+            try:
+                vault.rekey(pdir(pid), 'main', old, new)
+            except OSError as e:   # die Tresore der übrigen Profile trotzdem umschlüsseln
+                log(f'PIN-Tresor von Profil {pid} nicht umgeschlüsselt: {e.strerror}')
         log('Passwort geändert' if new else 'Anmeldung abgeschaltet')
         return self.send_json(200, {'ok': True, 'auth': bool(new)})
 
