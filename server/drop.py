@@ -135,6 +135,21 @@ def _save_reasons(r):
     os.replace(tmp, _reasons_file())
 
 
+_UNREADABLE = set()   # schon gemeldete Dateien
+
+
+def _name_ok(folder, n):
+    """Namen, die kein UTF-8 sind (z. B. Latin-1 von einem alten Gerät), lassen sich der App nicht schicken: auslassen und einmal melden"""
+    try:
+        n.encode('utf-8')
+        return True
+    except UnicodeEncodeError:
+        if (folder, n) not in _UNREADABLE:
+            _UNREADABLE.add((folder, n))
+            print(f'Eingangsordner {folder}: Der Dateiname {os.fsencode(n)!r} ist kein UTF-8, die Datei wird übergangen. Bitte umbenennen.', flush=True)
+        return False
+
+
 def _entries(folder, settle):
     out = []
     try:
@@ -144,7 +159,7 @@ def _entries(folder, settle):
     now = time.time()
     for n in sorted(names):
         p = os.path.join(folder, n)
-        if n.startswith('.') or not os.path.isfile(p) or n.lower().endswith(TEMP_EXT) or n.lower() == 'desktop.ini':
+        if n.startswith('.') or not os.path.isfile(p) or n.lower().endswith(TEMP_EXT) or n.lower() == 'desktop.ini' or not _name_ok(folder, n):
             continue
         st = os.stat(p)
         if settle and now - st.st_mtime < SETTLE_SECONDS:
