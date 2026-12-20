@@ -1417,10 +1417,11 @@ const QIF = {
   amount(s, typed) {
     s = String(s ?? '').trim().replace(/[\s€]/g, '');
     if (!s) return 0;
+    if (typed) s = s.replace(/(EUR|Euro)(?=[-–—]*$)/i, '');   // wie „€“, sonst wird aus „200.000 EUR“ 200,00 €
     // Minus hinten, wie in manchen Bankexporten: „12,50-“. Nicht bei „12,-“ (glatte zwölf Euro).
     const tail = /^[+]?[\d.,]*\d-$/.test(s); if (tail) s = s.slice(0, -1);
     s = QIF.plain(s);
-    if (typed && !/^[-+]?(\d+\.?\d*|\.\d+)[-–—]*(EUR|Euro)?[-–—]*$/i.test(s)) throw new Error('Betrag nicht lesbar: ' + s);
+    if (typed && !/^[-+]?(\d+\.?\d*|\.\d+)[-–—]*$/.test(s)) throw new Error('Betrag nicht lesbar: ' + s);
     const c = +(parseFloat(s) * 100).toFixed(6), v = Math.sign(c) * Math.round(Math.abs(c));   // 1,005 € wird 1,01 €, -1,115 € wird -1,12 €
     if (!isFinite(v)) throw new Error('Betrag nicht lesbar: ' + s);
     return tail ? -v : v;
@@ -1472,10 +1473,12 @@ const QIF = {
       if ((rec.T ?? rec.U) === undefined) res.problems.push(`Zeile ${no}: Buchung unvollständig, der Betrag fehlt`); else end(no);
     };
     const lines = text.split(/\r?\n/);
+    let last = 0;   // letzte Zeile mit Inhalt
     lines.forEach((ln, i) => {
       if (!ln.trim()) return;
+      const prev = last; last = i + 1;
       if (ln[0] === '!') {
-        unclosed(i);
+        unclosed(prev);
         const h = ln.trim();
         if (/^!Option:(MDY|DMY)$/i.test(h)) res.option = h.slice(8).toUpperCase();
         else if (/^!Type:/i.test(h)) section = h.slice(6).trim();
@@ -1489,7 +1492,7 @@ const QIF = {
       else if ((c === '$' || c === 'E') && splits.length) splits[splits.length - 1][c] = v;
       else rec[c] = v;
     });
-    unclosed(lines.length);
+    unclosed(last);
     // Datumsformat: ohne !Option entscheiden die Daten selbst. Passt nur eine Reihenfolge zu allen Daten, gilt sie.
     // Passen beide (alle Tage bis 12), gilt Tag.Monat bei Punkten (deutscher Export) und Monat/Tag sonst (Quicken US).
     const parts = res.tx.map(t => (t.rawDate.match(/(\d+)\D+(\d+)\D+(\d+)/) || []).slice(1).map(Number));
@@ -1742,10 +1745,10 @@ const UI = { txGroup: (() => { try { return localStorage.getItem('kontor-txgroup
 const NOFILTER = () => ({ acct: '', month: '', cat: '', tag: '', q: '', kind: '' });
 /* Filter nach Art wie in der Übersicht: Einnahmen, Ausgaben, Gespart, Getilgt; „savetilg“ = Gespart und getilgt (lila Balken) */
 const KIND_FILTERS = { in: 'Nur Einnahmen', out: 'Nur Ausgaben', save: 'Nur Gespart', tilg: 'Nur Getilgt', savetilg: 'Gespart und getilgt' };
-function txKindMatch(t, kind, ctx, act) {
+function txKindMatch(t, kind, ctx, act, cat) {   // cat: von einer Aufteilung nur die Teile dieser Kategorie
   if (!act.has(t.acct)) return false;   // die Übersicht zählt nur aktive Konten
   const want = kind === 'savetilg' ? ['save', 'tilg'] : [kind];
-  return txParts(t, ctx).some(f => want.includes(f.kind) && !((f.kind === 'in' || f.kind === 'out') && f.cat && XFER_ONLY.test(f.cat)));
+  return txParts(t, ctx, cat).some(f => want.includes(f.kind) && !((f.kind === 'in' || f.kind === 'out') && f.cat && XFER_ONLY.test(f.cat)));
 }
 const amtDE = c => (Math.abs(c) / 100).toFixed(2).replace('.', ',');
 const parseTags = s => [...new Set(String(s || '').split(',').map(x => x.trim()).filter(Boolean))];
@@ -1936,7 +1939,7 @@ function saveTx() {
   for (const s of !tr && e.splitOn ? e.splits : []) {
     const to = (s.category.match(/^\[(.*)\]$/) || [])[1], self = to === e.acct;
     if (to === undefined || (DB.accounts[to] && !self) || (t && (!self || t.acct === e.acct) && (t.splits || []).some(p => p.transfer === to))) continue;   // alte Daten bleiben speicherbar
-    return toast(self ? `Ein Teil kann nicht auf das eigene Konto „${to}“ umgebucht werden.` : `Das Konto „${to}“ gibt es nicht. In eckigen Klammern steht der Name eines vorhandenen Kontos.`);
+    return toast(self ? `Ein Teil kann nicht auf das eigene Konto „${to}“ umgebucht werden.` : !to.trim() ? 'In den eckigen Klammern fehlt der Kontoname. Ein Konto ohne Namen gibt es nicht.' : `Das Konto „${to}“ gibt es nicht. In eckigen Klammern steht der Name eines vorhandenen Kontos.`);
   }
   if (!t) { t = { id: ++DB.seq, imp: null, number: '', cleared: '' }; t.key = 'm' + t.id; DB.tx.push(t); }
   const was = { acct: t.acct, date: t.date, sides: splitSides(t), own: splitCopies(t) };
@@ -2586,7 +2589,7 @@ function undoChanges(changes) {
 }
 function ruleText(r) {
   const parts = [`${RULE_FIELDS[r.field]} ${RULE_OPS[r.op]} „${r.value}“`];
-  if (r.acct) parts.push(`Konto ${r.acct}`);
+  if (r.acct) parts.push(`Konto ${r.acct}${DB.accounts[r.acct] ? '' : ' (gelöscht)'}`);
   if (r.sign === 'out') parts.push('nur Ausgaben'); else if (r.sign === 'in') parts.push('nur Einnahmen');
   if (r.min != null || r.max != null) parts.push(`Betrag ${r.min != null ? 'ab ' + money(r.min) : ''}${r.min != null && r.max != null ? ' ' : ''}${r.max != null ? 'bis ' + money(r.max) : ''}`);
   return parts.join(', ');
@@ -2826,7 +2829,7 @@ function updateContractPreview() {
   else if (i.anytime) lines.push(`Jederzeit kündbar mit ${noticeText(ED)} Frist, frühestens zum ${dDE(i.earliestEnd)}.`);
   if (ED.match) lines.push(i.payments.length
     ? `${i.payments.length} passende Zahlungen, die letzte am ${dDE(i.last ? i.last.date : i.payments[0].date)} über ${money(Math.abs(i.last ? i.last.amount : i.payments[0].amount))}.${i.priceChanged && ED.amount ? ' <span class="neg">Der Betrag weicht vom Vertrag ab.</span>' : ''}`
-    : 'Keine passenden Zahlungen gefunden. Prüfe den Text.');
+    : ED.acct && !DB.accounts[ED.acct] ? `Keine passenden Zahlungen gefunden. Das Konto „${esc(ED.acct)}“ ist gelöscht.` : 'Keine passenden Zahlungen gefunden. Prüfe den Text.');
   el.innerHTML = lines.map(l => `<p>${l}</p>`).join('') || '<p class="muted">Trage Betrag und Laufzeit ein, dann siehst du hier Kosten und Fristen.</p>';
 }
 function saveContract() {
@@ -3373,7 +3376,7 @@ function parseCSV(text) {
    oder Zeilenende. Jedes andere gehört zum Text („Monitor 24" schwarz“): Es fällt weg, verschluckt aber keine weiteren Zeilen.
    Ein Paar mitten im Text schützt ein Trennzeichen dazwischen nur, wenn die Zeile bloß so die richtige Zahl von Spalten hat. */
 function splitCSV(text, sep) {
-  const rows = []; let row = [], cell = '', rowQuoted = false;
+  const rows = []; let row = [], cell = '', rowQuoted = false, no = 1, at = 1;   // at: Zeile der Datei, in der die Reihe beginnt
   const after = new RegExp(`[ \\t]*(?:${sep === '\t' ? '\\t' : sep}|[\\r\\n]|$)`, 'y'), nl = /[\r\n]/g;
   const eolAt = i => { nl.lastIndex = i; const m = nl.exec(text); return m ? m.index : text.length; }, lineAt = i => text.slice(i, eolAt(i));
   // Schließendes Anführungszeichen ab i: das letzte der nächsten Gruppe mit ungerader Anzahl („""“ steht für ein Zeichen im Text).
@@ -3410,14 +3413,14 @@ function splitCSV(text, sep) {
     if (c === '"') {
       const m = cell.trim() ? null : quotedAt(i), inner = m != null ? null : innerAt(i);
       if (inner != null) { cell += inner; i += inner.length + 1; }
-      else if (m != null) { cell += m.replace(/""/g, '"'); i += m.length + 1; rowQuoted = true; }
+      else if (m != null) { cell += m.replace(/""/g, '"'); i += m.length + 1; rowQuoted = true; no += (m.match(/\r\n?|\n/g) || []).length; }
     }
     else if (c === sep) { row.push(cell); cell = ''; }
-    else if (c === '\n' || c === '\r') { if (c === '\r' && text[i + 1] === '\n') i++; row.push(cell); rows.push(row); row = []; cell = ''; rowQuoted = false; }
+    else if (c === '\n' || c === '\r') { if (c === '\r' && text[i + 1] === '\n') i++; row.push(cell); row.line = at; at = ++no; rows.push(row); row = []; cell = ''; rowQuoted = false; }
     else cell += c;
   }
-  if (cell || row.length) { row.push(cell); rows.push(row); }
-  return rows.map(r => r.map(x => x.trim())).filter(r => r.some(x => x));
+  if (cell || row.length) { row.push(cell); row.line = at; rows.push(row); }
+  return rows.map(r => Object.assign(r.map(x => x.trim()), { line: r.line })).filter(r => r.some(x => x));
 }
 const knownTitles = r => r.filter(c => Object.values(CSV_GUESS).some(re => re.test(c))).length;
 function findHeader(rows) {
@@ -3516,11 +3519,11 @@ function csvTx(st) {
   const amtCols = [m.amount, m.debit, m.credit].filter(i => i !== undefined);
   // Vorgemerkte Umsätze (Sparkasse: Spalte „Info“, DKB: „Status“) sind noch nicht gebucht: Betrag und Tag können sich ändern
   const stateCols = head.map((h, i) => /^(info|status)$/i.test(h) ? i : -1).filter(i => i >= 0); let pending = 0;
-  data.forEach((r, k) => {
+  data.forEach(r => {
     if (r.length < 2) return;
     if (sumLine(r)) return;
     if (stateCols.some(i => /^(umsatz )?vorgemerkt$/i.test(r[i] || ''))) { pending++; return; }
-    const line = st.headerIdx + k + 2;
+    const line = r.line;
     const date = m.date !== undefined ? parseDateAny(r[m.date], order) : null;
     if (!date) { if (r.filter(Boolean).length > 2) errors.push(`Zeile ${line}: Datum fehlt oder unlesbar`); return; }
     if (amtCols.length && amtCols.every(i => r[i] === undefined || (!r[i].trim() && r.slice(head.length).some(Boolean)))) { errors.push(`Zeile ${line}: Betrag fehlt`); return; }
@@ -4244,12 +4247,12 @@ function ppRows(st) {
   const c = ppCols(st.rows[st.headerIdx]), get = (r, k) => c[k] >= 0 ? String(r[c[k]] || '').replace(/\s+/g, ' ').trim() : '';
   const body = st.rows.slice(st.headerIdx + 1), zi = (st.rows[st.headerIdx] || []).findIndex(h => /^(time ?zone|zeitzone)$/i.test(String(h || '').trim()));
   const all = [], errors = [], order = dateOrder(body.map(r => get(r, 'date')), zi >= 0 ? (body.map(r => r[zi]).find(z => String(z || '').trim()) || '') : '');
-  st.rows.slice(st.headerIdx + 1).forEach((r, k) => {
-    const date = parseDateAny(get(r, 'date'), order); if (!date) { if (get(r, 'date')) errors.push(`Zeile ${st.headerIdx + k + 2}: Datum nicht lesbar (${get(r, 'date')})`); return; }
-    let net; try { net = csvAmount(get(r, 'net') || get(r, 'gross')); } catch (e) { errors.push(`Zeile ${st.headerIdx + k + 2}: Betrag nicht lesbar`); return; }
+  st.rows.slice(st.headerIdx + 1).forEach(r => {
+    const date = parseDateAny(get(r, 'date'), order); if (!date) { if (get(r, 'date')) errors.push(`Zeile ${r.line}: Datum nicht lesbar (${get(r, 'date')})`); return; }
+    let net; try { net = csvAmount(get(r, 'net') || get(r, 'gross')); } catch (e) { errors.push(`Zeile ${r.line}: Betrag nicht lesbar`); return; }
     all.push({ date, time: get(r, 'time'), name: get(r, 'name'), type: get(r, 'type'), status: get(r, 'status'), cur: get(r, 'cur').toUpperCase() || 'EUR',
       net, code: get(r, 'code'), ref: get(r, 'ref'), item: get(r, 'item'), subject: get(r, 'subject'), note: get(r, 'note'), inv: get(r, 'inv'),
-      bal: get(r, 'bal'), impact: get(r, 'impact'), line: st.headerIdx + k + 2 });
+      bal: get(r, 'bal'), impact: get(r, 'impact'), line: r.line });
   });
   const ok = x => (!x.status || /abgeschlossen|completed|erledigt/i.test(x.status)) && !/^memo$/i.test(x.impact) && !/autori[sz]ierung|authori[sz]ation/i.test(x.type) && x.net !== 0;
   return { all, rows: all.filter(x => ok(x) && x.cur === 'EUR'), errors };
@@ -5462,7 +5465,7 @@ function currentTxList() {
   const f = UI.f, set = acctSet(f.acct);
   const kctx = f.kind ? wealthCtx() : null, kact = f.kind ? activeNames() : null;
   return DB.tx.filter(t =>
-    (!f.kind || txKindMatch(t, f.kind, kctx, kact)) &&
+    (!f.kind || txKindMatch(t, f.kind, kctx, kact, filterCat(f))) &&
     (!set || set.has(t.acct)) &&
     (!f.month || t.date.startsWith(f.month)) &&
     (!f.cat || (f.cat === '__none' ? isUncategorized(t) : f.cat === '__xfer' ? (t.transfer && t.transfer !== t.acct) : f.cat === '__noxfer' ? !isXferTx(t) : f.cat === '__xhint' ? !!transferHint(t, UI.xidx || (UI.xidx = xferIndex())) : txInCat(t, f.cat))) &&
