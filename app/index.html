@@ -2297,13 +2297,15 @@ function saveInst() {
   else { closeDialog(); render(); }
   toast(`${e.id ? 'Institut gespeichert' : `„${name}“ angelegt`}${n ? `, ${n} ${n === 1 ? 'Konto' : 'Konten'} zugeordnet` : ''}.`);
 }
+/* Eintrag für ein gelöschtes Konto in „Nur bei Konto“, sonst stünde dort „Alle Konten“ und würde so gespeichert */
+const goneAcctOpt = n => n && !DB.accounts[n] ? `<option value="${esc(n)}" selected>${esc(n)} (gelöscht)</option>` : '';
 /* Was beim Löschen eines Kontos passiert (für die Sicherheitsabfrage) */
 function acctDeleteImpact(name) {
   const own = DB.tx.filter(t => t.acct === name), ids = new Set(own.map(t => t.id));
   const linked = DB.tx.filter(t => t.acct !== name && ((t.link && ids.has(t.link)) || t.transfer === name || (t.splits || []).some(x => x.transfer === name)));
   return { own, gen: linked.filter(t => t.gen && ids.has(t.gen)), other: linked.filter(t => !(t.gen && ids.has(t.gen))),
     loans: (DB.loans || []).filter(l => l.acct === name), rules: (DB.rules || []).filter(r => r.transfer === name || r.acct === name),
-    stmts: (DB.statements || []).filter(x => x.acct === name), groups: (DB.groups || []).filter(g => g.accts.includes(name)) };
+    contracts: (DB.contracts || []).filter(c => c.acct === name), stmts: (DB.statements || []).filter(x => x.acct === name), groups: (DB.groups || []).filter(g => g.accts.includes(name)) };
 }
 /* Konto mit allen Buchungen löschen. Gegenbuchungen, die Kontor selbst erzeugt hat, gehen mit; echte Buchungen in anderen
    Konten bleiben und stehen danach ohne Kategorie da. Liefert eine Kopie des vorherigen Stands zum Rückgängigmachen. */
@@ -2316,8 +2318,8 @@ function deleteAccount(name) {
   }
   DB.tx = DB.tx.filter(t => !gone.has(t.id));
   for (const l of im.loans) l.acct = '';
-  for (const r of im.rules) { if (r.transfer === name) r.transfer = ''; if (r.acct === name) r.acct = ''; }
-  for (const c of DB.contracts || []) if (c.acct === name) c.acct = '';
+  // „Nur bei Konto“ bleibt in Regeln und Verträgen stehen: geleert würde es alle Konten bedeuten
+  for (const r of im.rules) { if (r.transfer === name) r.transfer = ''; r.active = false; }
   for (const g of DB.groups || []) g.accts = g.accts.filter(x => x !== name);
   delete DB.accounts[name];
   if (UI.f.acct === name) UI.f.acct = '';
@@ -2329,7 +2331,8 @@ function acctDeleteConfirm(name) {
     im.own.length ? `${pl(im.own.length, 'Buchung', 'Buchungen')} in diesem Konto werden gelöscht${im.gen.length ? `, dazu ${pl(im.gen.length, 'erzeugte Gegenbuchung', 'erzeugte Gegenbuchungen')} in anderen Konten` : ''}` : 'Das Konto hat keine Buchungen',
     im.other.length ? `${pl(im.other.length, 'Umbuchung', 'Umbuchungen')} in anderen Konten ${im.other.length === 1 ? 'bleibt' : 'bleiben'} erhalten und ${im.other.length === 1 ? 'steht' : 'stehen'} danach ohne Kategorie da` : '',
     im.loans.length ? `der Kredit „${esc(im.loans[0].name)}“ verliert sein Kreditkonto` : '',
-    im.rules.length ? `${pl(im.rules.length, 'Regel', 'Regeln')} ${im.rules.length === 1 ? 'verweist' : 'verweisen'} auf das Konto und ${im.rules.length === 1 ? 'wird' : 'werden'} angepasst` : '',
+    im.rules.length ? `${pl(im.rules.length, 'Regel', 'Regeln')} ${im.rules.length === 1 ? 'verweist' : 'verweisen'} auf das Konto und ${im.rules.length === 1 ? 'wird' : 'werden'} abgeschaltet` : '',
+    im.contracts.length ? `${pl(im.contracts.length, 'Vertrag gilt', 'Verträge gelten')} nur für dieses Konto und ${im.contracts.length === 1 ? 'findet' : 'finden'} danach keine Zahlungen mehr, bis du ein anderes Konto wählst` : '',
     im.stmts.length ? `${pl(im.stmts.length, 'abgelegter Kontoauszug bleibt', 'abgelegte Kontoauszüge bleiben')} auf dem Server` : ''].filter(Boolean);
   return `<div class="del-confirm" role="alert">
     <p><b>Konto „${esc(name)}“ endgültig löschen?</b></p>
@@ -2371,7 +2374,7 @@ function renameCategory(from, to) {
   }
   for (const t of DB.tx) { t.category = map(t.category); for (const s of t.splits || []) s.category = map(s.category); }
   catRefsMap(map);
-  if (UI.f.cat === from) UI.f.cat = to;
+  UI.f.cat = map(UI.f.cat);
 }
 /* Regeln und Verträge zeigen auf Kategorien: beim Umbenennen und Zusammenführen mitziehen,
    sonst legt die nächste Regel-Zuordnung den alten Namen wieder an. */
@@ -2382,6 +2385,7 @@ function catRefsMap(map) {
 function mergeCategory(from, to) {
   for (const t of DB.tx) { if (t.category === from) t.category = to; for (const s of t.splits || []) if (s.category === from) s.category = to; }
   catRefsMap(c => c === from ? to : c);
+  if (UI.f.cat === from) UI.f.cat = to;
   delete DB.categories[from];
   if (!DB.categories[to]) DB.categories[to] = { name: to, income: false, desc: '' };
 }
@@ -2392,6 +2396,7 @@ function deleteCategory(name) {
   for (const r of DB.rules || []) if (r.category === name) { r.category = ''; if (!r.transfer) r.active = false; }
   for (const c of DB.contracts || []) if (c.category === name) c.category = '';
   delete DB.categories[name];
+  if (UI.f.cat === name && !allCategories().some(c => catIn(c, name))) UI.f.cat = '';   // mit Unterkategorien passt der Filter noch
   return n;
 }
 function tagUsage() {
@@ -2402,6 +2407,7 @@ function tagUsage() {
 function renameTag(from, to) {
   for (const t of DB.tx) if ((t.tags || []).includes(from)) t.tags = [...new Set(t.tags.map(g => g === from ? to : g))];
   DB.tags = [...new Set(DB.tags.map(g => g === from ? to : g))].sort((a, b) => a.localeCompare(b, 'de'));
+  for (const r of DB.rules || []) if ((r.tags || []).includes(from)) r.tags = [...new Set(r.tags.map(g => g === from ? to : g))];   // sonst legt die Regel den alten Tag wieder an
   if (UI.f.tag === from) UI.f.tag = to;
 }
 /* ---------- Regeln für die automatische Zuordnung ----------
@@ -2517,7 +2523,7 @@ function ruleForm() {
       <label class="field"><span>Feld</span><select id="ru-field">${opt(RULE_FIELDS, e.field)}</select></label>
       <label class="field"><span>Vergleich</span><select id="ru-op">${opt(RULE_OPS, e.op)}</select></label>
       <label class="field wide"><span>Text (Groß- und Kleinschreibung egal)</span><input type="text" id="ru-value" value="${esc(e.value)}" placeholder="z. B. REWE" autofocus></label>
-      <label class="field"><span>Nur bei Konto</span><select id="ru-acct"><option value="">Alle Konten</option>${Object.keys(DB.accounts).sort((a, b) => a.localeCompare(b, 'de')).map(a => `<option value="${esc(a)}" ${a === e.acct ? 'selected' : ''}>${esc(a)}</option>`).join('')}</select></label>
+      <label class="field"><span>Nur bei Konto</span><select id="ru-acct"><option value="">Alle Konten</option>${goneAcctOpt(e.acct)}${Object.keys(DB.accounts).sort((a, b) => a.localeCompare(b, 'de')).map(a => `<option value="${esc(a)}" ${a === e.acct ? 'selected' : ''}>${esc(a)}</option>`).join('')}</select></label>
       <label class="field"><span>Richtung</span><select id="ru-sign">${opt({ any: 'Ausgaben und Einnahmen', out: 'Nur Ausgaben', in: 'Nur Einnahmen' }, e.sign)}</select></label>
       <label class="field"><span>Betrag ab € (optional)</span><input type="text" id="ru-min" inputmode="decimal" value="${e.min != null ? amtDE(e.min) : ''}"></label>
       <label class="field"><span>Betrag bis € (optional)</span><input type="text" id="ru-max" inputmode="decimal" value="${e.max != null ? amtDE(e.max) : ''}"></label>
@@ -2685,7 +2691,7 @@ function contractForm() {
       <label class="field"><span>Betrag in €</span><input type="text" id="co-amount" inputmode="decimal" value="${e.amount ? amtDE(e.amount) : ''}" placeholder="0,00"></label>
       <label class="field"><span>Rhythmus</span><select id="co-interval">${opt(INTERVALS, e.interval)}</select></label>
       <label class="field"><span>Zahlungen erkennen am Text</span><input type="text" id="co-match" list="payeelist" value="${esc(e.match)}" placeholder="Empfänger wie in den Buchungen"></label>
-      <label class="field"><span>Nur bei Konto</span><select id="co-acct"><option value="">Alle Konten</option>${Object.keys(DB.accounts).sort((a, b) => a.localeCompare(b, 'de')).map(a => `<option value="${esc(a)}" ${a === e.acct ? 'selected' : ''}>${esc(a)}</option>`).join('')}</select></label>
+      <label class="field"><span>Nur bei Konto</span><select id="co-acct"><option value="">Alle Konten</option>${goneAcctOpt(e.acct)}${Object.keys(DB.accounts).sort((a, b) => a.localeCompare(b, 'de')).map(a => `<option value="${esc(a)}" ${a === e.acct ? 'selected' : ''}>${esc(a)}</option>`).join('')}</select></label>
     </div>
     <h3 class="step">Laufzeit und Kündigung</h3>
     ${e.isNew ? '' : contractBadDates(DB.contracts.find(x => x.id === e.id) || {}).map(([, l, v]) => `<p class="neg">${l}: Gespeichert ist „${esc(v)}“, das ist kein gültiges Datum. Bitte neu eintragen, sonst bleibt das Feld leer.</p>`).join('')}
@@ -3688,7 +3694,7 @@ function journalEnd(j) {
   const now = new Map(DB.tx.map(t => [t.id, t])), u = { added: [], removed: [], changed: [], accounts: [], base: {} };
   for (const [id, b] of j.tx) { const t = now.get(id); if (!t) u.removed.push(JSON.parse(b)); else if (JSON.stringify(t) !== b) u.changed.push({ id, n: noteHash(t), d: fieldDiff(JSON.parse(b), JSON.parse(JSON.stringify(t))) }); }
   for (const t of DB.tx) if (!j.tx.has(t.id)) u.added.push([t.id, jsonHash(t)]);
-  for (const [k, a] of Object.entries(DB.accounts)) { const b = j.accts.get(k); if (!b) u.accounts.push({ name: k, h: jsonHash(JSON.parse(acctJson(a))) }); else if (b !== acctJson(a)) u.accounts.push({ name: k, d: fieldDiff(JSON.parse(b), JSON.parse(acctJson(a))) }); }
+  for (const [k, a] of Object.entries(DB.accounts)) { const b = j.accts.get(k); if (!b) { const refs = acctRefs(k); u.accounts.push(Object.assign({ name: k, h: jsonHash(JSON.parse(acctJson(a))) }, refs.length ? { refs } : {})); } else if (b !== acctJson(a)) u.accounts.push({ name: k, d: fieldDiff(JSON.parse(b), JSON.parse(acctJson(a))) }); }
   // Erzeugte Gegenbuchungen, die schon vor dem Import nicht mehr zu ihrer Quelle gehörten: eigenständig, kommen immer zurück
   const pre = id => { const b = j.tx.get(id); return b && JSON.parse(b); };
   u.loose = [...u.removed, ...u.changed].map(x => pre(x.id)).filter(t => t.gen && !genBelongs(t, pre(t.gen))).map(t => t.id);
@@ -3735,9 +3741,11 @@ const journalNames = (kind, fn, mapper) => function (...args) {
   for (const a of ac) a.h = jsonHash(DB.accounts[a.name]);
   return res;
 };
-const acctInUse = (n, file) => DB.tx.some(t => t.acct === n || t.transfer === n || (t.splits || []).some(s => s.transfer === n))
+/* Regeln und Verträge mit „Nur bei Konto“ n. Nach dem Löschen des Kontos stehen sie noch da: refs im Journal sind die von vor dem Import */
+const acctRefs = n => [...(DB.rules || []), ...(DB.contracts || [])].filter(x => x.acct === n).map(x => x.id);
+const acctInUse = (n, file, refs = []) => DB.tx.some(t => t.acct === n || t.transfer === n || (t.splits || []).some(s => s.transfer === n))
   || (DB.groups || []).some(g => g.accts.includes(n)) || (DB.loans || []).some(l => l.acct === n)
-  || (DB.rules || []).some(r => r.acct === n || r.transfer === n) || (DB.contracts || []).some(c => c.acct === n)
+  || (DB.rules || []).some(r => r.transfer === n) || acctRefs(n).some(id => !refs.includes(id))
   || (DB.statements || []).some(x => x.acct === n && x.name !== file);
 /* Wie viele Buchungen aus diesem Import wurden seither bearbeitet? Nur bekannt, solange er sein Journal hat */
 function importEdited(rec) {
@@ -3790,7 +3798,7 @@ function undoImport(id) {
     for (const a of u.accounts) {
       const cur = DB.accounts[a.name]; if (!cur || back.has(a.name)) continue;
       if (a.d) { if (!fieldRestore(cur, a.d)) out.kept++; continue; }
-      if (jsonHash(JSON.parse(acctJson(cur))) !== a.h || acctInUse(a.name, rec.file)) continue;   // neues Konto, seither bearbeitet oder benutzt
+      if (jsonHash(JSON.parse(acctJson(cur))) !== a.h || acctInUse(a.name, rec.file, a.refs)) continue;   // neues Konto, seither bearbeitet oder benutzt
       // Den Kontoauszug, den dieser Import abgelegt hat, mit entfernen (die Datei bleibt im Archiv des Servers)
       DB.statements = (DB.statements || []).filter(x => x.acct !== a.name);
       delete DB.accounts[a.name]; if (UI.f.acct === a.name) UI.f.acct = '';
@@ -5071,6 +5079,10 @@ function statementsPanel() {
 function deleteTag(name) {
   let n = 0; for (const t of DB.tx) if ((t.tags || []).includes(name)) { t.tags = t.tags.filter(g => g !== name); n++; }
   DB.tags = DB.tags.filter(g => g !== name);
+  for (const r of DB.rules || []) if ((r.tags || []).includes(name)) {
+    r.tags = r.tags.filter(g => g !== name);
+    if (!r.category && !r.transfer && !r.tags.length && !r.rename) r.active = false;   // ohne Aktion würde sie nur spätere Regeln blockieren
+  }
   if (UI.f.tag === name) UI.f.tag = '';
   return n;
 }
@@ -6433,7 +6445,7 @@ function instPanel(i, list) {
         <div class="field wide row">
           <label class="btn" for="logo-${id}">Eigenes Logo hochladen</label><input type="file" id="logo-${id}" data-logo="${esc(i.id)}" accept="image/*" hidden>
           ${i.logo ? `<button data-logo-del="${esc(i.id)}">Logo entfernen</button>` : '<span class="muted">PNG, JPG oder SVG. Wird auf 96 × 96 Pixel verkleinert.</span>'}
-          ${list.length ? '' : `<button class="danger" data-inst-del="${esc(i.id)}">Institut löschen</button>`}
+          ${list.length ? '' : `<span id="idel-${id}"><button class="danger" data-inst-del="${esc(i.id)}">Institut löschen</button></span>`}
         </div>
       </div></details></div>`;
 }
@@ -6672,8 +6684,12 @@ document.addEventListener('change', e => {
   }
   else if (t.dataset.tagname) {
     const from = t.dataset.tagname, to = t.value.trim();
-    if (!to || to === from) { t.value = from; return; }
+    if (!to || to === from) { t.value = from; if ($('[data-tagmergeyes]')) render(); return; }
     if (to.includes(',')) { t.value = from; toast('Ein Tag darf kein Komma enthalten.'); return; }
+    if (DB.tags.includes(to)) {
+      t.closest('tr').lastElementChild.innerHTML = `<div class="row nowrap"><span class="muted">„${esc(to)}“ gibt es schon. Beide zusammenführen?</span><button class="danger" data-tagmergeyes="${esc(from)}" data-to="${esc(to)}">Ja</button><button data-tagdelno="1">Nein</button></div>`;
+      return;
+    }
     renameTag(from, to); save(); render(); toast(`Tag in „${to}“ umbenannt.`);
   }
   else if (t.id === 'f-acct') { UI.f.acct = t.value; UI.limit = 150; render(); }
@@ -7147,6 +7163,7 @@ document.addEventListener('click', e => {
     $('#td-' + slug(g)).innerHTML = `<div class="row nowrap"><span class="muted">${n ? 'Wird bei ' + n + ' Buchungen entfernt.' : 'Löschen?'}</span><button class="danger" data-tagdelyes="${esc(g)}">Ja</button><button data-tagdelno="1">Nein</button></div>`;
     return;
   }
+  if (t.dataset.tagmergeyes) { renameTag(t.dataset.tagmergeyes, t.dataset.to); save(); render(); return toast(`„${t.dataset.tagmergeyes}“ in „${t.dataset.to}“ zusammengeführt.`); }
   if (t.dataset.tagdelyes) { const n = deleteTag(t.dataset.tagdelyes); save(); render(); return toast(`Tag gelöscht${n ? ` und bei ${n} Buchungen entfernt` : ''}.`); }
   if (t.id === 'tx-stats') { UI.txStats = !UI.txStats; try { localStorage.setItem('kontor-txstats', UI.txStats ? '1' : '0'); } catch (err) { } return render(); }
   if (t.dataset.grptoggle != null) { const k = t.dataset.grptoggle; UI.grpClosed.has(k) ? UI.grpClosed.delete(k) : UI.grpClosed.add(k); return render(); }
@@ -7180,7 +7197,12 @@ document.addEventListener('click', e => {
   else if (t.id === 'wipe-yes') { DB = ensureModel(Store.empty()); save(); UI.year = null; toast('Alle Daten gelöscht.'); location.hash = 'uebersicht'; render(); }
   else if (t.id === 'wipe-no') render();
   else if (t.dataset.logoDel) { DB.institutes[t.dataset.logoDel].logo = ''; save(); render(); }
-  else if (t.dataset.instDel) { delete DB.institutes[t.dataset.instDel]; save(); render(); }
+  else if (t.dataset.instDel) {
+    const i = t.dataset.instDel, loans = Object.values(DB.accounts).filter(a => a.institute === i).map(a => `„${esc(a.name)}“`);   // Kreditkonten stehen nicht in der Liste darüber
+    $('#idel-' + slug(i)).innerHTML = `<div class="row"><span class="muted">${loans.length ? `${loans.join(', ')} ${loans.length === 1 ? 'steht' : 'stehen'} danach ohne Institut da.` : 'Löschen?'}</span><button class="danger" data-inst-delyes="${esc(i)}">Ja</button><button data-inst-delno="1">Nein</button></div>`;
+  }
+  else if (t.dataset.instDelyes) { const i = t.dataset.instDelyes; for (const a of Object.values(DB.accounts)) if (a.institute === i) a.institute = ''; delete DB.institutes[i]; save(); render(); }
+  else if (t.dataset.instDelno) render();
 });
 document.addEventListener('keydown', e => {
   if (e.key !== 'Enter') return;
