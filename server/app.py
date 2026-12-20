@@ -529,7 +529,7 @@ def report_disk_errors(route):
             raise
         except OSError as e:
             why = e.strerror or type(e).__name__
-            log(f'{self.command} {urlparse(self.path).path}: {why}')
+            log(f'{self.command} {urlparse(self.path).path}: ' + str(e).encode('ascii', 'backslashreplace').decode())   # Dateinamen: nicht an der Zeichenkodierung des Logs scheitern
             return self.send_json(500, {'error': DISK_ERRORS.get(e.errno, f'Dateifehler auf dem Server: {why}.')})
     return run
 
@@ -810,8 +810,10 @@ class Handler(BaseHTTPRequestHandler):
             if path == '/api/archive/delete':
                 drop.archive_delete(body.get('path'), body.get('kind') or '')
                 return self.send_json(200, {'ok': True})
-        except (FileNotFoundError, ValueError) as e:
-            return self.send_json(404, {'error': str(e)})
+        except (FileNotFoundError, ValueError) as e:   # vom System gemeldet (errno) steht der Serverpfad im Text
+            return self.send_json(404, {'error': 'Datei oder Ordner nicht gefunden' if getattr(e, 'errno', None) else str(e)})
+        except OSError:   # Meldung ohne Serverpfad: report_disk_errors
+            raise
         except Exception as e:
             return self.send_json(500, {'error': f'{type(e).__name__}: {e}'})
         return self.send_json(404, {'error': 'Nicht gefunden'})
@@ -823,6 +825,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == '/api/archive/upload':
             q = parse_qs(urlparse(self.path).query)
+            if not self.headers.get('Content-Length'):   # etwa stückweise übertragen (chunked): Der Inhalt ginge unbemerkt verloren
+                return self.send_json(411, {'error': 'Die Längenangabe (Content-Length) fehlt, die Datei ist nicht abgelegt.'})
             try:
                 n = self.body_length()
             except ValueError as e:
@@ -1053,6 +1057,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(400, {'error': 'Das neue Passwort braucht mindestens 8 Zeichen.'})
         if not new and not self.home():
             return self.send_json(403, {'error': 'Die Anmeldung lässt sich nur aus dem Heimnetz abschalten.'})
+        if new and any(password_ok(new, p['hash']) for p in list(PROFILES.values())):   # dessen Anmeldung öffnete sonst alle Profile. Den Grund nicht nennen
+            return self.send_json(400, {'error': 'Bitte ein anderes Passwort wählen.'})
         try:
             set_password_hash(make_hash(new) if new else '')
         except OSError as e:
