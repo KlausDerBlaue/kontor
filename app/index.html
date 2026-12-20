@@ -1314,7 +1314,7 @@ function linkTransfer(t, to) {
 function setTransfer(id, to) {
   const t = DB.tx.find(x => x.id === id); if (!t || to === t.acct) return;
   if ((t.transfer || '') === (to || '')) return;
-  const snap = JSON.stringify(DB.tx), mark = importMark();
+  const before = new Map(DB.tx.map(x => [x.id, JSON.stringify(x)])), mark = importMark();
   const freed = unlinkCounterpart(t);
   const arrow = t.amount < 0 ? 'nach' : 'von';
   let msg;
@@ -1324,8 +1324,27 @@ function setTransfer(id, to) {
     msg = r.linked ? `Umbuchung ${arrow} „${to}“: mit der Buchung vom ${dDE(r.date)} dort verknüpft.` : r.split ? `Umbuchung ${arrow} „${to}“: gehört zur aufgeteilten Buchung vom ${dDE(r.date)} dort.${r.note}` : `Umbuchung ${arrow} „${to}“: dort gab es kein Gegenstück, die Gegenbuchung wurde angelegt.`;
   }
   if (freed && freed !== 'deleted') msg += ` Die bisherige Gegenbuchung in „${freed.acct}“ steht jetzt ohne Kategorie da.`;
+  const undo = txUndo(before);
   save(); render();
-  toast(msg, { label: 'Rückgängig', run: () => { if (undoBlocked(mark)) return; DB.tx = JSON.parse(snap); save(); render(); toast('Rückgängig gemacht.'); } }, 9000);
+  toast(msg, { label: 'Rückgängig', run: () => { if (undoBlocked(mark)) return; const done = undo(); save(); render(); toast(done ? 'Rückgängig gemacht.' : 'Rückgängig geht nicht mehr: Die Buchungen wurden inzwischen gelöscht oder anders zugeordnet.'); } }, 9000);
+}
+/* Setzt nur die Buchungen zurück, die sich seit before (Kennung und JSON je Buchung) geändert haben. Was danach an anderen
+   Buchungen passiert, bleibt. Geht nicht mehr, wenn eine davon inzwischen fehlt oder mit einer anderen Buchung verknüpft ist. */
+function txUndo(before) {
+  const now = new Map(DB.tx.map(x => [x.id, x])), made = DB.tx.filter(x => !before.has(x.id)).map(x => x.id);
+  const old = [...before].filter(([id, j]) => !now.has(id) || JSON.stringify(now.get(id)) !== j).map(([id, j]) => ({ id, j, gone: !now.has(id) }));
+  return () => {
+    const cur = new Map(DB.tx.map(x => [x.id, x])), ids = new Set([...made, ...old.map(o => o.id)]);
+    if (old.some(o => !o.gone && !cur.has(o.id)) || DB.tx.some(x => x.link && ids.has(x.link) && !ids.has(x.id))) return false;
+    DB.tx = DB.tx.filter(x => !made.includes(x.id));
+    for (const { id, j, gone } of old) {
+      if (gone) { DB.tx.push(JSON.parse(j)); continue; }
+      const x = cur.get(id); for (const k of Object.keys(x)) delete x[k];
+      Object.assign(x, JSON.parse(j));
+    }
+    DB.tx.sort((a, b) => a.date.localeCompare(b.date) || a.id - b.id);
+    return true;
+  };
 }
 /* Hinweise für Buchungen ohne Kategorie, die nach Umbuchung aussehen:
    eigene IBAN oder Kontonummer im Text, ein passendes offenes Gegenstück in einem anderen Konto, oder ein Stichwort. */
