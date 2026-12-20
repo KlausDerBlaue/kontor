@@ -1670,6 +1670,9 @@ function acctInfo(a) {
 /* Kategorien sind hierarchisch („Nebenk. Wohnung:Strom“). Eine Oberkategorie umfasst alle Unterkategorien. */
 const catIn = (c, f) => !!c && (c === f || c.startsWith(f + ':'));
 const txInCat = (t, f) => catIn(t.category, f) || (t.splits || []).some(x => !x.transfer && catIn(x.category, f));
+/* Beim Filter nach einer Kategorie zählen von einer aufgeteilten Buchung nur die passenden Teile. Ohne echte Kategorie im Filter: '' */
+const filterCat = f => f.cat && !/^__(none|xfer|noxfer|xhint)$/.test(f.cat) ? f.cat : '';
+const partInCat = (q, cat) => !cat || (!q.transfer && catIn(q.category, cat));
 /* Alle Kategorien samt Oberkategorien, nach Ebenen sortiert: [{ c, depth, kids }] */
 function catTree() {
   const set = new Set();
@@ -3055,10 +3058,11 @@ function wealthCtx(estimate) {
     matchLoan
   };
 }
-/* Teile einer Buchung nach Art: in, out (mit Kategorie), save (Sparen/Entnahme, to = Ziel), tilg (Tilgung/Kreditaufnahme), x (neutrale Umbuchung) */
-function txParts(t, ctx) {
+/* Teile einer Buchung nach Art: in, out (mit Kategorie), save (Sparen/Entnahme, to = Ziel), tilg (Tilgung/Kreditaufnahme), x (neutrale Umbuchung).
+   only: von einer aufgeteilten Buchung nur die Teile dieser Kategorie */
+function txParts(t, ctx, only) {
   const A = t.acct, spend = isSpendAcct(A), out = [], own = spend ? null : loanOfAcct(A), booked = bankInterest(own, t.date);
-  const parts = t.splits && t.splits.length ? t.splits.map(x => ({ transfer: x.transfer, cat: x.category, amount: x.amount })) : [{ transfer: t.transfer, cat: t.category, amount: t.amount }];
+  const parts = t.splits && t.splits.length ? t.splits.map(x => ({ transfer: x.transfer, cat: x.category, amount: x.amount, skip: !partInCat(x, only) })) : [{ transfer: t.transfer, cat: t.category, amount: t.amount }];
   let i = -1;   // Index des Teils, für die Verteilung der Monatszinsen
   const rate = (l, amount, cat, to) => {
     const z = ctx.interest(l, t.date, -amount, t.id + ':' + i);
@@ -3067,6 +3071,7 @@ function txParts(t, ctx) {
   };
   for (const q of parts) {
     i++;
+    if (q.skip) continue;
     if (q.transfer) {
       if (q.transfer === A) continue;
       const B = q.transfer;
@@ -5245,10 +5250,10 @@ function txGroupLabel(k, mode) {
   if (mode === 'month') return `${MONTHS[+k.slice(5, 7) - 1]} ${k.slice(0, 4)}`;
   return k;
 }
-/* Gruppen mit Anzahl und Summe; Tag und Monat absteigend, sonst nach Betrag (größter Umsatz zuerst) */
-function groupTx(list, mode) {
+/* Gruppen mit Anzahl und Summe (val: was von einer Buchung zählt); Tag und Monat absteigend, sonst nach Betrag (größter Umsatz zuerst) */
+function groupTx(list, mode, val) {
   const m = new Map();
-  for (const t of list) { const k = txGroupKey(t, mode); let g = m.get(k); if (!g) m.set(k, g = { key: k, list: [], sum: 0, abs: 0 }); g.list.push(t); g.sum += t.amount; g.abs += Math.abs(t.amount); }
+  for (const t of list) { const k = txGroupKey(t, mode); let g = m.get(k); if (!g) m.set(k, g = { key: k, list: [], sum: 0, abs: 0 }); const v = val(t); g.list.push(t); g.sum += v; g.abs += Math.abs(v); }
   const gs = [...m.values()];
   if (mode === 'day' || mode === 'month') gs.sort((a, b) => b.key.localeCompare(a.key));
   else gs.sort((a, b) => b.abs - a.abs || a.key.localeCompare(b.key, 'de'));
@@ -5258,7 +5263,7 @@ function groupTx(list, mode) {
 /* ---------- Statistik zu den gefilterten Buchungen ----------
    Gezählt wie in der Übersicht: Umbuchungen zwischen eigenen Konten nicht, Sparen und Tilgung getrennt von den Ausgaben.
    Anders als die Übersicht zählt sie alle Konten im Filter, auch inaktive. Bis 24 Monate je Monat, darüber je Jahr. */
-function txStatsPanel(list) {
+function txStatsPanel(list, cat) {
   if (!list.length) return '<div class="panel"><h2>Statistik</h2><p class="muted">Keine Buchungen für diesen Filter.</p></div>';
   const ctx = wealthCtx(), byCat = {}, per = {};
   let inc = 0, out = 0, sav = 0, til = 0, xn = 0;
@@ -5267,7 +5272,7 @@ function txStatsPanel(list) {
   const byYear = nMonths > 24, keyOf = d => byYear ? d.slice(0, 4) : d.slice(0, 7);
   for (const t of list) {
     const pk = per[keyOf(t.date)] || (per[keyOf(t.date)] = { in: 0, out: 0, save: 0 });
-    for (const f of txParts(t, ctx)) {
+    for (const f of txParts(t, ctx, cat)) {
       if (f.kind === 'x') continue;
       if (f.kind === 'save') { sav -= f.amount; pk.save -= f.amount; continue; }
       if (f.kind === 'tilg') { til -= f.amount; pk.save -= f.amount; continue; }
@@ -5317,14 +5322,17 @@ Views.buchungen = () => {
   let list = currentTxList();
   UI.xidx = null;
   list = list.slice().sort((a, b) => b.date.localeCompare(a.date) || b.id - a.id);
-  /* Mit Filter nach Art zählt nur der passende Teil (z. B. bei einer Kreditrate nur die Zinsen als Ausgabe), wie in der Übersicht */
-  const sum = f.kind ? (() => { const ctx = wealthCtx(), want = f.kind === 'savetilg' ? ['save', 'tilg'] : [f.kind];
-    return list.reduce((s, t) => s + txParts(t, ctx).filter(p => want.includes(p.kind) && !((p.kind === 'in' || p.kind === 'out') && p.cat && XFER_ONLY.test(p.cat))).reduce((x, p) => x + p.amount, 0), 0); })()
-    : list.reduce((s, t) => s + t.amount, 0);
+  /* Mit Filter nach Art zählt nur der passende Teil (z. B. bei einer Kreditrate nur die Zinsen als Ausgabe), wie in der Übersicht,
+     mit Filter nach Kategorie von einer Aufteilung nur deren Teile */
+  const cat = filterCat(f), add = (s, p) => s + p.amount;
+  const val = f.kind ? (() => { const ctx = wealthCtx(), want = f.kind === 'savetilg' ? ['save', 'tilg'] : [f.kind];
+    return t => txParts(t, ctx, cat).filter(p => want.includes(p.kind) && !((p.kind === 'in' || p.kind === 'out') && p.cat && XFER_ONLY.test(p.cat))).reduce(add, 0); })()
+    : t => cat && t.splits && t.splits.length ? t.splits.filter(q => partInCat(q, cat)).reduce(add, 0) : t.amount;
+  const sum = list.reduce((s, t) => s + val(t), 0);
   // Auswahl gilt nur für die gefilterten Buchungen
   const inList = new Set(list.map(t => t.id));
   for (const id of UI.sel) if (!inList.has(id)) UI.sel.delete(id);
-  const grouped = UI.txGroup ? groupTx(list, UI.txGroup) : null;
+  const grouped = UI.txGroup ? groupTx(list, UI.txGroup, val) : null;
   const open = grouped ? grouped.flatMap(g => UI.grpClosed.has(g.key) ? [] : g.list) : list;
   const visible = open.slice(0, UI.limit), vis = new Set(visible);
   UI.selOrder = visible.map(t => t.id);
@@ -5369,7 +5377,7 @@ Views.buchungen = () => {
   } else rows = visible.map(rowOf).join('');
   return `
     <div class="row spread"><h1>Buchungen</h1><div class="row"><button id="tx-stats" class="${UI.txStats ? 'on' : ''}" aria-pressed="${!!UI.txStats}" title="Statistik wie in der Übersicht für die gefilterten Buchungen ein- oder ausblenden">📊 Statistik</button><button id="tx-export" title="Exportiert die gefilterten Buchungen">Als CSV exportieren</button><button data-print="1" title="Die gefilterten Buchungen drucken oder als PDF speichern">Drucken</button><button class="primary" id="tx-new">+ Neue Buchung</button></div></div>
-    ${UI.txStats ? txStatsPanel(list) : ''}
+    ${UI.txStats ? txStatsPanel(list, cat) : ''}
     <div class="panel">
       <div class="row">
         <select id="f-acct" aria-label="Konto oder Kontogruppe"><option value="">Alle Konten</option>${acctFilterOptions(f.acct)}</select>
