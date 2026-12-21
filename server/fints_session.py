@@ -223,6 +223,27 @@ def _money(amount_obj):
     return int((v * 100).to_integral_value()) if v is not None else None
 
 
+# Länge der IBAN je Land (SEPA-Raum). Nur damit lässt sich eine IBAN vom direkt angehängten Namen trennen.
+IBAN_LEN = {'AD': 24, 'AT': 20, 'BE': 16, 'BG': 22, 'CH': 21, 'CY': 28, 'CZ': 24, 'DE': 22, 'DK': 18, 'EE': 20, 'ES': 24, 'FI': 18,
+            'FR': 27, 'GB': 22, 'GI': 23, 'GR': 27, 'HR': 21, 'HU': 28, 'IE': 22, 'IS': 26, 'IT': 27, 'LI': 21, 'LT': 20, 'LU': 20,
+            'LV': 21, 'MC': 27, 'MT': 31, 'NL': 18, 'NO': 15, 'PL': 28, 'PT': 25, 'RO': 24, 'SE': 24, 'SI': 19, 'SK': 24, 'SM': 27}
+
+
+def _iban_ok(s):
+    return int(''.join(str(int(c, 36)) for c in s[4:] + s[:4])) % 97 == 1
+
+
+def _payee_iban(payee, iban):
+    """Manche Banken liefern bei Daueraufträgen und Echtzeitüberweisungen die IBAN der Gegenseite direkt vor dem Namen im
+    Namensfeld („DE89…Erika Muster“). Eine gültige IBAN am Anfang wird abgetrennt. -> (Name, IBAN)"""
+    while True:   # manche liefern sie doppelt
+        n = IBAN_LEN.get(payee[:2])
+        head, rest = payee[:n or 0], payee[n or 0:].strip()
+        if not (n and rest and re.fullmatch(r'[A-Z]{2}\d{2}[A-Z0-9]+', head) and _iban_ok(head)):
+            return payee, iban
+        payee, iban = rest, iban or head
+
+
 def _tx_row(t):
     d = t.data
     day = d.get('date') or d.get('entry_date')
@@ -234,13 +255,14 @@ def _tx_row(t):
     if isinstance(purpose, (list, tuple)):
         purpose = ' '.join(purpose)
     posting = (d.get('posting_text') or '').strip()
+    payee, iban = _payee_iban(payee, (d.get('applicant_iban') or '').replace(' ', ''))
     memo = ' · '.join(x for x in [re.sub(r'\s+', ' ', purpose).strip(), posting if posting and posting != payee else ''] if x)
     return {
         'date': day.isoformat() if hasattr(day, 'isoformat') else str(day),
         'amount': amount,
         'payee': payee or posting,
         'memo': memo,
-        'iban': (d.get('applicant_iban') or '').replace(' ', ''),
+        'iban': iban,
         'ref': (d.get('end_to_end_reference') or d.get('customer_reference') or '').strip(),
     }
 
@@ -294,9 +316,10 @@ def _camt_rows(docs):
             if ref.upper() == 'NOTPROVIDED':
                 ref = ''
             purpose = re.sub(r'\s+', ' ', purpose).strip()
+            payee, iban = _payee_iban(payee, iban.replace(' ', ''))
             memo = ' · '.join(x for x in [purpose, posting if posting and posting != payee else ''] if x)
             rows.append({'date': day, 'amount': cents, 'payee': payee or posting, 'memo': memo,
-                         'iban': iban.replace(' ', ''), 'ref': ref})
+                         'iban': iban, 'ref': ref})
     return rows
 
 
