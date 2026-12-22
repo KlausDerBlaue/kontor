@@ -4228,7 +4228,7 @@ async function commitHold(stArg, opts = {}) {
 const PP_COL = { date: /^(datum|date)$/i, time: /^(uhrzeit|time)$/i, name: /^name$/i, type: /^(typ|beschreibung|type|description)$/i, status: /^status$/i,
   cur: /^(währung|currency)$/i, gross: /^(brutto|gross)$/i, net: /^(netto|net)$/i, code: /^(transaktionscode|transaction id)$/i,
   ref: /^(zugehöriger transaktionscode|reference txn id)$/i, item: /^(artikelbezeichnung|item title)$/i, subject: /^(betreff|subject)$/i,
-  note: /^(hinweis|note)$/i, bal: /^(guthaben|balance)$/i, impact: /^(auswirkung auf guthaben|balance impact)$/i, inv: /^(rechnungsnummer|invoice number)$/i };
+  note: /^(hinweis|note)$/i, bal: /^(guthaben|balance)$/i, impact: /^(auswirkung auf guthaben|balance impact)$/i, inv: /^(rechnungsnummer|invoice number)$/i, bank: /^(bankreferenz|bank reference id)$/i };
 function ppCols(head) { const c = {}; for (const [k, re] of Object.entries(PP_COL)) c[k] = head.findIndex(h => re.test(String(h || '').trim())); return c; }
 const isPPHead = head => { const c = ppCols(head || []); return c.date >= 0 && c.cur >= 0 && c.net >= 0 && c.code >= 0 && (c.gross >= 0 || c.type >= 0); };
 const PP_FUND = /bankgutschrift|bank deposit|einzahlung|vom bankkonto|abbuchung.*bankkonto|lastschrift/i;
@@ -4244,19 +4244,25 @@ function ppInit(st) {
   st.pp = { acct: acc ? acc.name : '__new', newName: 'PayPal' };
   return true;
 }
-/* Zeilen der Datei: nur abgeschlossene Euro-Buchungen, die das Guthaben ändern */
+/* Zeilen der Datei: nur Euro-Buchungen, die das Guthaben ändern. Nennt die Datei die „Auswirkung auf Guthaben“, entscheidet sie:
+   PayPal führt Aufladungen vom Bankkonto dauerhaft als „Ausstehend“, obwohl sie gebucht sind. Zeilen „Warenkorbartikel“ sind keine
+   Buchungen, sondern die Artikel einer Zahlung (gleicher Transaktionscode, Preis nur im Brutto): Sie liefern den Artikeltext. */
+const PP_ITEM = /^(warenkorbartikel|shopping cart item)$/i;
 function ppRows(st) {
   const c = ppCols(st.rows[st.headerIdx]), get = (r, k) => c[k] >= 0 ? String(r[c[k]] || '').replace(/\s+/g, ' ').trim() : '';
   const body = st.rows.slice(st.headerIdx + 1), zi = (st.rows[st.headerIdx] || []).findIndex(h => /^(time ?zone|zeitzone)$/i.test(String(h || '').trim()));
-  const all = [], errors = [], order = dateOrder(body.map(r => get(r, 'date')), zi >= 0 ? (body.map(r => r[zi]).find(z => String(z || '').trim()) || '') : '');
+  const all = [], items = new Map(), errors = [], order = dateOrder(body.map(r => get(r, 'date')), zi >= 0 ? (body.map(r => r[zi]).find(z => String(z || '').trim()) || '') : '');
   st.rows.slice(st.headerIdx + 1).forEach(r => {
+    if (PP_ITEM.test(get(r, 'type'))) { const k = get(r, 'code'), i = get(r, 'item'); if (k && i) items.set(k, (items.get(k) || []).concat(i)); return; }
     const date = parseDateAny(get(r, 'date'), order); if (!date) { if (get(r, 'date')) errors.push(`Zeile ${r.line}: Datum nicht lesbar (${get(r, 'date')})`); return; }
     let net; try { net = csvAmount(get(r, 'net') || get(r, 'gross')); } catch (e) { errors.push(`Zeile ${r.line}: Betrag nicht lesbar`); return; }
     all.push({ date, time: get(r, 'time'), name: get(r, 'name'), type: get(r, 'type'), status: get(r, 'status'), cur: get(r, 'cur').toUpperCase() || 'EUR',
       net, code: get(r, 'code'), ref: get(r, 'ref'), item: get(r, 'item'), subject: get(r, 'subject'), note: get(r, 'note'), inv: get(r, 'inv'),
-      bal: get(r, 'bal'), impact: get(r, 'impact'), line: r.line });
+      bal: get(r, 'bal'), impact: get(r, 'impact'), bank: get(r, 'bank'), line: r.line });
   });
-  const ok = x => (!x.status || /abgeschlossen|completed|erledigt/i.test(x.status)) && !/^memo$/i.test(x.impact) && !/autori[sz]ierung|authori[sz]ation/i.test(x.type) && x.net !== 0;
+  const booked = x => /^(soll|haben|debit|credit)$/i.test(x.impact) && /^(ausstehend|pending)$/i.test(x.status);
+  const ok = x => (!x.status || /abgeschlossen|completed|erledigt/i.test(x.status) || booked(x)) && !/^memo$/i.test(x.impact) && !/autori[sz]ierung|authori[sz]ation/i.test(x.type) && x.net !== 0;
+  for (const x of all) if (!x.item && items.has(x.code)) { const l = [...new Set(items.get(x.code))]; x.item = l.slice(0, 3).join(', ') + (l.length > 3 ? ` und ${l.length - 3} weitere` : ''); }
   return { all, rows: all.filter(x => ok(x) && x.cur === 'EUR'), errors };
 }
 /* Händler zu einer Zeile ohne Namen: Fremdwährungszahlung zur Umrechnung, Zahlung zur Aufladung */
@@ -4280,7 +4286,7 @@ function ppPlan(st) {
     if (fund) { payee = 'PayPal-Aufladung'; memo = `Vom Bankkonto${merchant ? ` für ${merchant}` : ''}${x.type ? ' · ' + x.type : ''}`; }
     if (wd) { payee = 'PayPal-Auszahlung'; memo = 'Auf das Bankkonto' + (x.type ? ' · ' + x.type : ''); }
     out.push({ key: 'pp|' + (x.code || [x.date, x.time, x.net, x.type].join('|')), date: x.date, time: x.time, amount: x.net, payee, memo,
-      kind: fund ? 'fund' : wd ? 'out' : 'pay', merchant, bal: x.bal });
+      kind: fund ? 'fund' : wd ? 'out' : 'pay', merchant, bal: x.bal, ppRef: (fund || wd) && x.bank.length >= 6 ? x.bank : '' });
   }
   out.sort((a, b) => (a.date + a.time).localeCompare(b.date + b.time));
   // Guthaben vor der ersten Buchung, falls die Datei es nennt
@@ -4289,15 +4295,20 @@ function ppPlan(st) {
   if (first) { try { start = csvAmount(first.bal) - first.amount; } catch (e) { } }
   return { tx: out, errors, start, skipped: all.length - rows.length };
 }
-/* Passende PayPal-Buchung im Bankkonto: Betrag umgekehrt, höchstens 6 Tage später (oder 1 Tag früher), „PayPal“ im Text, noch nicht verknüpft */
+/* Passende PayPal-Buchung im Bankkonto: Betrag umgekehrt, „PayPal“ im Text, noch nicht verknüpft. Nennt PayPal eine Bankreferenz und
+   steht sie im Verwendungszweck, ist es diese Buchung. Sonst höchstens 6 Tage später (oder 1 Tag früher), die nächstliegende;
+   eine Bankbuchung mit der Referenz einer anderen offenen Aufladung bleibt für diese frei. */
 function ppBankMatch(t, ppAcct, used) {
-  let best = null, bd = 99;
+  let best = null, bd = 99, others = null;
   for (const x of DB.tx) {
     if (x.acct === ppAcct || used.has(x.id) || x.link || x.gen || x.amount !== -t.amount || (x.splits && x.splits.length)) continue;
     if (x.transfer && x.transfer !== ppAcct) continue;
     if (isPPAcct(DB.accounts[x.acct])) continue;
     if (!/paypal/i.test(`${x.payee || ''} ${x.payeeOrig || ''} ${x.memo || ''}`)) continue;
+    if (t.ppRef && (x.memo || '').includes(t.ppRef)) return x;
     const d = daysBetween(t.date, x.date); if (d < -1 || d > 6) continue;
+    others = others || DB.tx.filter(y => y.ppRef && y !== t && y.ppRef !== t.ppRef && !y.link).map(y => y.ppRef);
+    if (others.some(r => (x.memo || '').includes(r))) continue;
     const k = Math.abs(d); if (k < bd) { best = x; bd = k; }
   }
   return best;
@@ -4370,6 +4381,7 @@ async function commitPP(stArg, opts = {}) {
   for (const t of plan.tx) {
     if (keys.has(t.key)) continue;
     const n = { id: ++DB.seq, imp: impId, key: t.key, acct, date: t.date, amount: t.amount, payee: t.payee, memo: t.memo, number: '', cleared: '', category: '', cls: '', transfer: null, splits: [], tags: [], pp: t.kind };
+    if (t.ppRef) n.ppRef = t.ppRef;
     DB.tx.push(n); added.push(n);
   }
   const ruled = applyRules(added.filter(n => n.pp === 'pay')).length;
