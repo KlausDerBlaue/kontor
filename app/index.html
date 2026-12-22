@@ -4293,7 +4293,11 @@ function ppPlan(st) {
   let start = null;
   const first = out.find(t => t.bal);
   if (first) { try { start = csvAmount(first.bal) - first.amount; } catch (e) { } }
-  return { tx: out, errors, start, skipped: all.length - rows.length };
+  // Guthaben laut Datei nach der letzten Buchung: belegt nach dem Import, dass der Kontostand stimmt
+  let end = null;
+  const last = out.filter(t => t.bal).pop();
+  if (last) { try { end = { amount: csvAmount(last.bal), date: last.date }; } catch (e) { } }
+  return { tx: out, errors, start, end, skipped: all.length - rows.length };
 }
 /* Passende PayPal-Buchung im Bankkonto: Betrag umgekehrt, „PayPal“ im Text, noch nicht verknüpft. Nennt PayPal eine Bankreferenz und
    steht sie im Verwendungszweck, ist es diese Buchung. Sonst höchstens 6 Tage später (oder 1 Tag früher), die nächstliegende;
@@ -4388,6 +4392,9 @@ async function commitPP(stArg, opts = {}) {
   for (const n of added) if (n.pp !== 'pay') { const m = ppBankMatch(n, acct, used); if (m) { used.add(m.id); ppLink(n, m); linked++; } }
   dedupeTransfers(DB);   // gleich hier statt erst beim nächsten Laden, damit „Rückgängig“ es mit zurücknimmt
   DB.tx.sort((a, b) => a.date.localeCompare(b.date) || a.id - b.id);
+  // Stimmt der Kontostand mit dem Guthaben laut Datei überein, gilt er als Stand laut Bank: Ein Anfangssaldo von 0 ist dann kein fehlender
+  const pa = DB.accounts[acct], e = plan.end;
+  if (e && pa && !pa.locked && !(pa.bank && pa.bank.date > e.date) && balance(acct, e.date) === e.amount) pa.bank = e;
   DB.imports.push({ id: impId, file: st.file, date: new Date().toISOString(), count: added.length });
   save();
   await archiveImported(st, acct);
