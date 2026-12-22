@@ -6843,7 +6843,7 @@ document.addEventListener('change', e => {
     if (!to || to === from) { t.value = from; if ($('[data-tagmergeyes]')) render(); return; }
     if (to.includes(',')) { t.value = from; toast('Ein Tag darf kein Komma enthalten.'); return; }
     if (DB.tags.includes(to)) {
-      t.closest('tr').lastElementChild.innerHTML = `<div class="row nowrap"><span class="muted">„${esc(to)}“ gibt es schon. Beide zusammenführen?</span><button class="danger" data-tagmergeyes="${esc(from)}" data-to="${esc(to)}">Ja</button><button data-tagdelno="1">Nein</button></div>`;
+      askInCell(t.closest('tr').lastElementChild, `<div class="row nowrap"><span class="muted">„${esc(to)}“ gibt es schon. Beide zusammenführen?</span><button class="danger" data-tagmergeyes="${esc(from)}" data-to="${esc(to)}">Ja</button><button data-tagdelno="1">Nein</button></div>`);
       return;
     }
     renameTag(from, to); save(); render(); toast(`Tag in „${to}“ umbenannt.`);
@@ -7212,7 +7212,7 @@ document.addEventListener('click', e => {
   if (t.dataset.stmtjump) { e.preventDefault(); UI.open['stmt-' + t.dataset.stmtjump] = true; render(); const el = $('#statements'); if (el) el.scrollIntoView({ block: 'start' }); return; }
   if (t.dataset.stmtopen) return openStatement(t.dataset.stmtopen, false);
   if (t.dataset.stmtdl) return openStatement(t.dataset.stmtdl, true);
-  if (t.dataset.stmtdel) { $('#sd-' + t.dataset.stmtdel).innerHTML = `<div class="row nowrap" style="justify-content:flex-end"><span class="muted">Löschen?</span><button class="danger" data-stmtdelyes="${esc(t.dataset.stmtdel)}">Ja</button><button data-stmtdelno="1">Nein</button></div>`; return; }
+  if (t.dataset.stmtdel) { askInCell($('#sd-' + t.dataset.stmtdel), `<div class="row nowrap" style="justify-content:flex-end"><span class="muted">Löschen?</span><button class="danger" data-stmtdelyes="${esc(t.dataset.stmtdel)}">Ja</button><button data-stmtdelno="1">Nein</button></div>`); return; }
   if (t.dataset.stmtdelno) return render();
   if (t.dataset.stmtdelyes) {
     const id = t.dataset.stmtdelyes, s0 = DB.statements.find(x => x.id === id);
@@ -7259,7 +7259,7 @@ document.addEventListener('click', e => {
     [DB.rules[i], DB.rules[j]] = [DB.rules[j], DB.rules[i]]; save(); return render();
   }
   if (t.dataset.ruledel) {
-    $('#rd-' + t.dataset.ruledel).innerHTML = `<span class="muted">Löschen?</span> <button class="danger" data-ruledelyes="${esc(t.dataset.ruledel)}">Ja</button> <button data-ruledelno="1">Nein</button>`;
+    askInCell($('#rd-' + t.dataset.ruledel), `<span class="muted">Löschen?</span> <button class="danger" data-ruledelyes="${esc(t.dataset.ruledel)}">Ja</button> <button data-ruledelno="1">Nein</button>`);
     return;
   }
   if (t.dataset.ruledelyes) { DB.rules = DB.rules.filter(r => r.id !== t.dataset.ruledelyes); save(); render(); return toast('Regel gelöscht. Bereits zugeordnete Buchungen behalten ihre Kategorie.'); }
@@ -7303,7 +7303,7 @@ document.addEventListener('click', e => {
   }
   if (t.dataset.catdel) {
     const c = t.dataset.catdel, n = (catUsage()[c] || { n: 0 }).n;
-    $('#cd-' + slug(c)).innerHTML = `<div class="row nowrap"><span class="muted">${n ? n + ' Buchungen werden ohne Kategorie.' : 'Löschen?'}</span><button class="danger" data-catdelyes="${esc(c)}">Ja</button><button data-catdelno="1">Nein</button></div>`;
+    askInCell($('#cd-' + slug(c)), `<div class="row nowrap"><span class="muted">${n ? n + ' Buchungen werden ohne Kategorie.' : 'Löschen?'}</span><button class="danger" data-catdelyes="${esc(c)}">Ja</button><button data-catdelno="1">Nein</button></div>`);
     return;
   }
   if (t.dataset.catdelyes) { const n = deleteCategory(t.dataset.catdelyes); save(); render(); return toast(`Kategorie gelöscht${n ? `, ${n} Buchungen sind jetzt ohne Kategorie` : ''}.`); }
@@ -7316,7 +7316,7 @@ document.addEventListener('click', e => {
   }
   if (t.dataset.tagdel) {
     const g = t.dataset.tagdel, n = (tagUsage()[g] || { n: 0 }).n;
-    $('#td-' + slug(g)).innerHTML = `<div class="row nowrap"><span class="muted">${n ? 'Wird bei ' + n + ' Buchungen entfernt.' : 'Löschen?'}</span><button class="danger" data-tagdelyes="${esc(g)}">Ja</button><button data-tagdelno="1">Nein</button></div>`;
+    askInCell($('#td-' + slug(g)), `<div class="row nowrap"><span class="muted">${n ? 'Wird bei ' + n + ' Buchungen entfernt.' : 'Löschen?'}</span><button class="danger" data-tagdelyes="${esc(g)}">Ja</button><button data-tagdelno="1">Nein</button></div>`);
     return;
   }
   if (t.dataset.tagmergeyes) { renameTag(t.dataset.tagmergeyes, t.dataset.to); save(); render(); return toast(`„${t.dataset.tagmergeyes}“ in „${t.dataset.to}“ zusammengeführt.`); }
@@ -7337,7 +7337,7 @@ document.addEventListener('click', e => {
   else if (t.id === 'imp-cancel') { UI.pending = null; render(); }
   else if (t.dataset.undo) {
     const rec = DB.imports.find(x => x.id === t.dataset.undo), n = importEdited(rec);
-    t.closest('td').innerHTML = `<span>${rec && rec.undo ? 'Import zurücknehmen?' + (n ? ` ${n === 1 ? 'Eine Buchung daraus wurde' : n + ' Buchungen daraus wurden'} seither bearbeitet und ${n === 1 ? 'geht' : 'gehen'} mit verloren.` : '') : 'Nur die Buchungen dieses Imports löschen? Vollständig zurücknehmen lässt sich dieser Import nicht mehr.'}</span> <button class="danger" data-undo-yes="${esc(t.dataset.undo)}">Ja</button> <button data-undo-no="1">Abbrechen</button>`;
+    askInCell(t.closest('td'), `<span>${rec && rec.undo ? 'Import zurücknehmen?' + (n ? ` ${n === 1 ? 'Eine Buchung daraus wurde' : n + ' Buchungen daraus wurden'} seither bearbeitet und ${n === 1 ? 'geht' : 'gehen'} mit verloren.` : '') : 'Nur die Buchungen dieses Imports löschen? Vollständig zurücknehmen lässt sich dieser Import nicht mehr.'}</span> <button class="danger" data-undo-yes="${esc(t.dataset.undo)}">Ja</button> <button data-undo-no="1">Abbrechen</button>`);
   }
   else if (t.dataset.undoNo) render();
   else if (t.dataset.undoYes) {
@@ -7355,7 +7355,7 @@ document.addEventListener('click', e => {
   else if (t.dataset.logoDel) { DB.institutes[t.dataset.logoDel].logo = ''; save(); render(); }
   else if (t.dataset.instDel) {
     const i = t.dataset.instDel, loans = Object.values(DB.accounts).filter(a => a.institute === i).map(a => `„${esc(a.name)}“`);   // Kreditkonten stehen nicht in der Liste darüber
-    $('#idel-' + slug(i)).innerHTML = `<div class="row"><span class="muted">${loans.length ? `${loans.join(', ')} ${loans.length === 1 ? 'steht' : 'stehen'} danach ohne Institut da.` : 'Löschen?'}</span><button class="danger" data-inst-delyes="${esc(i)}">Ja</button><button data-inst-delno="1">Nein</button></div>`;
+    askInCell($('#idel-' + slug(i)), `<div class="row"><span class="muted">${loans.length ? `${loans.join(', ')} ${loans.length === 1 ? 'steht' : 'stehen'} danach ohne Institut da.` : 'Löschen?'}</span><button class="danger" data-inst-delyes="${esc(i)}">Ja</button><button data-inst-delno="1">Nein</button></div>`);
   }
   else if (t.dataset.instDelyes) { const i = t.dataset.instDelyes; for (const a of Object.values(DB.accounts)) if (a.institute === i) a.institute = ''; delete DB.institutes[i]; save(); render(); }
   else if (t.dataset.instDelno) render();
@@ -7380,6 +7380,13 @@ function setLogo(instId, file) {
   };
   img.onerror = () => { URL.revokeObjectURL(url); toast('Das Bild konnte nicht gelesen werden.'); };
   img.src = url;
+}
+
+/* Rückfrage anstelle eines Knopfs in einer Tabellenzelle. Sie ist breiter als der Knopf: In einem schmalen Fenster wächst die
+   Tabelle nach rechts aus dem sichtbaren Teil, „Ja“ und „Nein“ wären erst nach dem Scrollen zu sehen. */
+function askInCell(cell, html) {
+  cell.innerHTML = html;
+  cell.scrollIntoView({ block: 'nearest', inline: 'end' });
 }
 
 function setCategory(id, cat) {
