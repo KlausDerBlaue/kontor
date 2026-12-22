@@ -58,7 +58,7 @@ einer leeren Instanz (z. B. mit eigenem `DATA_DIR`). `python demo/make_demo.py` 
 
 ## Claude & KI (MCP)
 
-Kontor bietet unter `/mcp` eine Schnittstelle nach dem Model Context Protocol. Damit kann Claude die Daten eines Profils
+Kontor bietet unter `/mcp` eine Schnittstelle nach dem Model Context Protocol. Damit können KI-Programme wie LM Studio, Claude, ChatGPT oder Gemini die Daten eines Profils
 lesen und Fragen beantworten wie „Was habe ich 2026 für Lebensmittel ausgegeben?“ oder „Welche Abos laufen noch?“.
 
 - **Nur lesen:** Werkzeuge `konten`, `kategorien`, `buchungen_suchen`, `summen`, `vertraege`, `kredite`. Ändern geht nicht.
@@ -68,23 +68,57 @@ lesen und Fragen beantworten wie „Was habe ich 2026 für Lebensmittel ausgegeb
 - **Eigener Schlüssel je Profil:** in Kontor unter **Einstellungen → Claude & KI** erzeugen. Er wird nur einmal angezeigt, Kontor
   speichert nur einen Hash (`mcp.json` im Datenordner). Ein neuer Schlüssel ersetzt den alten.
 
-Einrichten in **Claude Code**:
+Kontor zeigt unter **Einstellungen → Claude & KI** fertige Vorlagen zum Kopieren, gleich nach dem Erzeugen mit dem Schlüssel.
+Stehen in der Datei schon andere Server, nur den Block `kontor` ergänzen.
+
+**LM Studio** (ab 0.3.17), Datei `mcp.json`:
+
+```json
+{"mcpServers": {"kontor": {"url": "http://<server>:8091/mcp", "headers": {"Authorization": "Bearer <schlüssel>"}}}}
+```
+
+**Claude Code**, Datei `.mcp.json` im Projektordner (nicht in ein Git-Repo aufnehmen, der Schlüssel steht darin):
+
+```json
+{"mcpServers": {"kontor": {"type": "http", "url": "http://<server>:8091/mcp", "headers": {"Authorization": "Bearer <schlüssel>"}}}}
+```
+
+Ist der Terminal-Befehl `claude` installiert, geht es auch damit:
 
 ```bash
 claude mcp add --transport http kontor http://<server>:8091/mcp --header "Authorization: Bearer <schlüssel>"
 ```
 
-In der **Claude-Desktop-App** über die kleine Brücke `kontor-mcp.py` (in Kontor zum Herunterladen, braucht Python),
-eingetragen in `claude_desktop_config.json`:
+**Claude-Desktop-App** über die kleine Brücke `kontor-mcp.py` (in Kontor zum Herunterladen, braucht Python),
+Datei `claude_desktop_config.json`:
 
 ```json
-{"mcpServers": {"kontor": {"command": "py", "args": ["C:\\Pfad\\kontor-mcp.py", "http://<server>:8091/mcp"],
+{"mcpServers": {"kontor": {"command": "py", "args": ["C:\\Kontor\\kontor-mcp.py", "http://<server>:8091/mcp"],
   "env": {"KONTOR_MCP_TOKEN": "<schlüssel>"}}}}
 ```
 
+**ChatGPT** (Desktop-App und Codex), Datei `~/.codex/config.toml`:
+
+```toml
+[mcp_servers.kontor]
+url = "http://<server>:8091/mcp"
+
+[mcp_servers.kontor.http_headers]
+Authorization = "Bearer <schlüssel>"
+```
+
+**Gemini** über Antigravity, Datei `~/.gemini/config/mcp_config.json` (das ältere Gemini CLI: `~/.gemini/settings.json` mit
+`httpUrl` statt `serverUrl`):
+
+```json
+{"mcpServers": {"kontor": {"serverUrl": "http://<server>:8091/mcp", "headers": {"Authorization": "Bearer <schlüssel>"}}}}
+```
+
+ChatGPT und Gemini im Browser und auf dem Handy erreichen Kontor nicht, sie fragen aus dem Internet an.
+
 Die Summen rechnet der Server wie die Übersicht der App, aber vereinfacht: Kreditraten zählen voll als Tilgung (ohne
-geschätzten Zinsanteil), Depots zeigen den Saldo der Buchungen statt des Kurswerts. Was Claude über die Schnittstelle liest,
-geht an den KI-Anbieter wie jede andere Frage an Claude.
+geschätzten Zinsanteil), Depots zeigen den Saldo der Buchungen statt des Kurswerts. Mit einem lokalen Modell in
+LM Studio bleiben die gelesenen Daten auf dem PC, bei Claude, ChatGPT und Gemini gehen sie an den Anbieter.
 
 ## Datenschutz
 

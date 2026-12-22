@@ -325,6 +325,8 @@ fieldset.sec { border: 1px solid var(--line); border-radius: 10px; padding: 12px
 fieldset.sec legend { font-weight: 700; padding: 0 6px; }
 fieldset.sec h3 { margin: 6px 0 0; font-size: 1rem; }
 fieldset.sec .grow { flex: 1 1 200px; min-width: 0; }
+fieldset.sec .mcp-steps { margin: 0; padding-left: 1.4em; display: flex; flex-direction: column; gap: 4px; }
+fieldset.sec textarea.mono { white-space: pre; overflow-x: auto; resize: vertical; }
 fieldset.sec .mono { font-family: ui-monospace, Consolas, monospace; font-size: .85em; }
 /* Profile: Umschalter in der Navigation, farbige Kante bei anderen Profilen als dem eigenen */
 .prof-btn { display: flex; align-items: center; gap: 8px; width: 100%; text-align: left; background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 6px 10px; color: var(--fg); font-weight: 600; }
@@ -684,27 +686,66 @@ function securityForm() {
       Gespeicherte Bank-PINs sind mit diesem Passwort verschlüsselt; beim Ändern werden sie neu verschlüsselt.</p>
   </fieldset>`;
 }
-/* Claude & KI (MCP): Schlüssel für das geöffnete Profil. Der Schlüssel steht nur direkt nach dem Erzeugen da. */
+/* Claude & KI (MCP): Schlüssel für das geöffnete Profil. Der Schlüssel steht nur direkt nach dem Erzeugen da, die Vorlagen
+   zeigen danach einen Platzhalter. */
+const MCP_APPS = { lmstudio: 'LM Studio', desktop: 'Claude-Desktop-App', code: 'Claude Code', chatgpt: 'ChatGPT', gemini: 'Gemini (Antigravity)' };
+const MCP_FILES = { lmstudio: 'mcp.json', desktop: 'claude_desktop_config.json', code: '.mcp.json', chatgpt: 'config.toml', gemini: 'mcp_config.json' };
+const MCP_NOKEY = 'HIER-SCHLÜSSEL-EINSETZEN';
+function mcpTemplate(app, url, tok, folder) {
+  const auth = { Authorization: 'Bearer ' + tok };
+  if (app === 'chatgpt') return `[mcp_servers.kontor]\nurl = ${JSON.stringify(url)}\n\n[mcp_servers.kontor.http_headers]\nAuthorization = ${JSON.stringify(auth.Authorization)}`;
+  const entry = app === 'lmstudio' ? { url, headers: auth }
+    : app === 'gemini' ? { serverUrl: url, headers: auth }
+    : app === 'code' ? { type: 'http', url, headers: auth }   // ohne „type“ überspringt Claude Code den Eintrag
+    : { command: 'py', args: [folder.replace(/[\\/]+$/, '') + '\\kontor-mcp.py', url], env: { KONTOR_MCP_TOKEN: tok } };
+  return JSON.stringify({ mcpServers: { kontor: entry } }, null, 2);
+}
+function mcpSetup() {
+  const url = new URL('mcp', location.href).href, tok = ED.mcpToken || MCP_NOKEY, app = ED.mcpApp || 'lmstudio', folder = ED.mcpFolder || 'C:\\Kontor';
+  const file = MCP_FILES[app];
+  const steps = {
+    lmstudio: ['In LM Studio rechts den Bereich „Program“ öffnen, dann „Install“ → „Edit mcp.json“.', 'Die Vorlage einfügen und speichern.',
+      'Im Chat „mcp/kontor“ einschalten. Das Modell muss Werkzeuge beherrschen (Tool Use).'],
+    desktop: [`<a href="kontor-mcp.py" download>kontor-mcp.py herunterladen</a> und in den Ordner unten legen. Python muss installiert sein.`,
+      'In Claude: Einstellungen → Entwickler → Konfiguration bearbeiten.', 'Die Vorlage einfügen, speichern und Claude ganz beenden und neu starten.'],
+    code: ['Im Projektordner eine Datei mit dem Namen <code>.mcp.json</code> anlegen (mit Punkt am Anfang).', 'Die Vorlage einfügen und speichern.',
+      'Eine neue Sitzung in diesem Ordner starten und den Server „kontor“ erlauben.'],
+    chatgpt: ['Im Explorer den Ordner <code>%USERPROFILE%\\.codex</code> öffnen und dort <code>config.toml</code> bearbeiten. Fehlt Ordner oder Datei, anlegen.',
+      'Die Vorlage am Ende der Datei einfügen und speichern.', 'Die ChatGPT-Desktop-App (oder Codex) neu starten. Mit <code>/mcp</code> siehst du, ob „kontor“ verbunden ist.'],
+    gemini: ['In Antigravity bei „MCP Servers“ die Datei öffnen, sie liegt unter <code>%USERPROFILE%\\.gemini\\config\\mcp_config.json</code>.',
+      'Die Vorlage einfügen und speichern.', 'Antigravity neu starten.']
+  }[app];
+  const text = mcpTemplate(app, url, tok, folder);
+  return `<h3>Einrichten in</h3>
+    <div class="seg" role="group" aria-label="Programm">${Object.entries(MCP_APPS).map(([k, l]) => `<button type="button" data-mcpapp="${k}" class="${k === app ? 'on' : ''}" aria-pressed="${k === app}">${l}</button>`).join('')}</div>
+    <ol class="mcp-steps">${steps.map(x => `<li>${x}</li>`).join('')}</ol>
+    ${app === 'desktop' ? `<label class="field"><span>Ordner, in dem kontor-mcp.py liegt</span><input type="text" id="mcp-folder" value="${esc(folder)}" spellcheck="false"></label>` : ''}
+    <label class="field"><span>Vorlage für <code>${file}</code></span><textarea id="mcp-tpl" class="mono" readonly rows="${text.split('\n').length + 1}" wrap="off" spellcheck="false">${esc(text)}</textarea></label>
+    <div class="row"><button type="button" class="primary" data-copy="mcp-tpl">Vorlage kopieren</button>${app === 'code' || app === 'chatgpt' ? '' : '<button type="button" id="mcp-dl">Als Datei speichern</button>'}</div>
+    ${{ chatgpt: '<p class="muted">Geht nur mit der Desktop-App und Codex. ChatGPT im Browser und auf dem Handy fragt aus dem Internet an und erreicht Kontor nicht.</p>',
+      gemini: '<p class="muted">Geht nicht mit der Gemini-App im Browser und auf dem Handy, sie fragt aus dem Internet an. Für das ältere Gemini CLI gehört der Block in <code>.gemini\\settings.json</code>, mit <code>httpUrl</code> statt <code>serverUrl</code>.</p>' }[app] || ''}
+    <p class="muted">${app === 'chatgpt' ? 'Gibt es schon einen Abschnitt <code>[mcp_servers.kontor]</code>, diesen ersetzen.' : 'Stehen in der Datei schon andere Server, nur den Block „kontor“ in <code>mcpServers</code> ergänzen.'}${app === 'code' ? ' Die Datei enthält den Schlüssel, also nicht in ein Git-Repo aufnehmen.' : ''}</p>
+    ${app === 'code' ? `<details class="sub-panel"><summary>Mit installiertem Terminal-Befehl „claude“</summary>
+      <p class="muted">Der Befehl gehört nicht zur Desktop-App. Meldet das Terminal „claude wurde nicht erkannt“, nimm die Vorlage oben.</p>
+      <div class="row nowrap"><input type="text" id="mcp-cc" readonly value="${esc(`claude mcp add --transport http kontor ${url} --header "Authorization: Bearer ${tok}"`)}" class="grow mono" aria-label="Befehl"><button type="button" data-copy="mcp-cc">Kopieren</button></div></details>` : ''}`;
+}
 function mcpForm() {
-  const m = ED.mcp, url = new URL('mcp', location.href).href, tok = ED.mcpToken, p = Profile.cur();
+  const m = ED.mcp, tok = ED.mcpToken, p = Profile.cur();
   if (!m) return `<fieldset class="sec"><legend>Claude & KI (MCP)</legend><p class="muted">Wird geladen …</p></fieldset>`;
-  const code = (id, text) => `<div class="row nowrap"><input type="text" id="${id}" readonly value="${esc(text)}" class="grow mono" aria-label="Zum Kopieren"><button type="button" data-copy="${id}">Kopieren</button></div>`;
-  const setup = tok ? `<p class="notice">Neuer Schlüssel für „${esc(p.name)}“. Er wird nur jetzt angezeigt. Kopiere ihn gleich in die Einrichtung unten.</p>
-    ${code('mcp-token', tok)}
-    <h3>Claude Code</h3><p class="muted">Im Terminal ausführen:</p>
-    ${code('mcp-cc', `claude mcp add --transport http kontor ${url} --header "Authorization: Bearer ${tok}"`)}
-    <h3>Claude-Desktop-App</h3>
-    <p class="muted">Die Desktop-App braucht eine kleine Brücke: <a href="kontor-mcp.py" download>kontor-mcp.py herunterladen</a> und z. B. unter Dokumente ablegen (Python muss installiert sein).
-      Dann in Claude unter Einstellungen → Entwickler → Konfiguration bearbeiten in <code>claude_desktop_config.json</code> eintragen und Claude neu starten (Pfad anpassen):</p>
-    ${code('mcp-desk', JSON.stringify({ mcpServers: { kontor: { command: 'py', args: ['C:\\Users\\DEIN-NAME\\Documents\\kontor-mcp.py', url], env: { KONTOR_MCP_TOKEN: tok } } } }))}` : '';
   return `<fieldset class="sec"><legend>Claude & KI (MCP)</legend>
-    <p class="muted">Claude (Desktop-App oder Claude Code) kann die Daten von „${esc(p.name)}“ lesen und Fragen dazu beantworten, z. B. „Was habe ich dieses Jahr für Lebensmittel ausgegeben?“.
-      <b>Nur lesen</b>: Claude kann nichts ändern. <b>Nur aus dem Heimnetz</b>: Die Schnittstelle antwortet nur Geräten im Heimnetz, auch mit Schlüssel, und nicht über einen Reverse Proxy. Die Antworten gehen an den KI-Anbieter, wie alles, was du Claude fragst.</p>
-    <p>${m.active ? `Schlüssel aktiv${m.created ? ' seit ' + esc(dDE(m.created.slice(0, 10))) : ''}.` : 'Kein Schlüssel eingerichtet, die Schnittstelle ist für dieses Profil aus.'}</p>
-    ${setup}
-    <div class="row"><button type="button" id="mcp-create" ${m.home ? '' : 'disabled'}>${m.active ? 'Neuen Schlüssel erzeugen' : 'Schlüssel erzeugen'}</button>${m.active ? '<button type="button" id="mcp-delete">Schlüssel entfernen</button>' : ''}</div>
-    <p class="muted">${m.active ? 'Ein neuer Schlüssel ersetzt den alten, Claude braucht dann den neuen. „Entfernen“ schaltet die Schnittstelle für dieses Profil ab. ' : ''}Adresse der Schnittstelle: <span class="num">${esc(url)}</span>${m.home ? '' : '. Einen Schlüssel gibt es nur direkt im Heimnetz, nicht über einen Reverse Proxy oder von unterwegs.'}</p>
+    <p class="muted">Ein KI-Programm auf deinem PC kann Fragen zu „${esc(p.name)}“ beantworten, z. B. „Was habe ich dieses Jahr für Lebensmittel ausgegeben?“. Es kann <b>nur lesen</b> und nur <b>aus dem Heimnetz</b>, nicht über einen Reverse Proxy.</p>
+    <p class="muted">Mit einem lokalen Modell in LM Studio bleiben die Daten auf deinem PC. Bei Claude, ChatGPT und Gemini gehen die abgefragten Daten an den Anbieter.</p>
+    <div class="row spread"><span>${m.active ? `<span class="chip ok">an</span> Schlüssel${m.created ? ' vom ' + esc(dDE(m.created.slice(0, 10))) : ''}` : '<span class="chip">aus</span> Kein Schlüssel eingerichtet'}</span>
+      <span class="row"><button type="button" id="mcp-create" class="${m.active ? '' : 'primary'}" ${m.home ? '' : 'disabled'}>${m.active ? 'Neuer Schlüssel' : 'Schlüssel erzeugen'}</button>${m.active ? '<button type="button" id="mcp-delete">Ausschalten</button>' : ''}</span></div>
+    ${m.home ? '' : '<p class="muted">Einen Schlüssel gibt es nur direkt im Heimnetz, nicht über einen Reverse Proxy oder von unterwegs.</p>'}
+    ${tok ? `<p class="notice" id="mcp-new">Der neue Schlüssel steht schon in den Vorlagen unten. Er wird nur jetzt angezeigt, ein älterer gilt nicht mehr.</p>`
+      : m.active ? `<p class="muted">Den Schlüssel zeigt Kontor nicht noch einmal an, in der Vorlage steht deshalb ein Platzhalter. Ein neuer Schlüssel macht den bisherigen in allen Programmen ungültig.</p>` : ''}
+    ${m.active ? mcpSetup() : ''}
   </fieldset>`;
+}
+function mcpDownload() {
+  const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([$('#mcp-tpl').value + '\n'], { type: 'application/json' }));
+  a.download = MCP_FILES[ED.mcpApp || 'lmstudio']; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 5000);
 }
 async function loadMcp() {
   try { const r = await pfetch('api/mcp', { cache: 'no-store' }); if (!r.ok) return; const j = await r.json(); if (ED && ED.mode === 'prefs') { ED.mcp = j; showDialog(); } } catch (e) { }
@@ -717,7 +758,7 @@ async function mcpAction(action) {
     if (!ED || ED.mode !== 'prefs') return;
     ED.mcp = Object.assign({}, ED.mcp, j); ED.mcpToken = j.token || ''; delete ED.mcp.token; showDialog();
     if (!j.token) toast('Schlüssel entfernt. Die MCP-Schnittstelle ist für dieses Profil aus.');
-    else { const el = $('#mcp-token'); if (el) el.scrollIntoView({ block: 'center' }); }
+    else { const el = $('#mcp-new'); if (el) el.scrollIntoView({ block: 'center' }); }
   } catch (e) { toast('Server nicht erreichbar: ' + e.message); }
 }
 async function saveAccess() {
@@ -6996,7 +7037,7 @@ function dialogChange(t) {
     (async () => { let n = 0; for (const f of files) if (await attachReceipt(id, f)) n++; save(); if (ED && ED.mode === 'tx') showDialog(); render(); if (n) toast(`${n} ${n === 1 ? 'Datei' : 'Dateien'} angehängt.`); })();
     return;
   }
-  if (ED.mode === 'prefs') { if (/^pf-/.test(t.name)) { Prefs.set(t.name.slice(3), t.value); showDialog(); } return; }
+  if (ED.mode === 'prefs') { if (t.id === 'mcp-folder') { ED.mcpFolder = t.value.trim(); showDialog(); return; } if (/^pf-/.test(t.name)) { Prefs.set(t.name.slice(3), t.value); showDialog(); } return; }
   if (ED.mode === 'profiles') return profileChange(t);
   if (ED.mode === 'cash') { if (t.name === 'ca-kind' || t.id === 'ca-acct') { readCash(); showDialog(); } return; }
   if (ED.mode === 'acct') {
@@ -7157,6 +7198,8 @@ document.addEventListener('click', e => {
   if (t.id === 'sec-access-save') return saveAccess();
   if (t.id === 'mcp-create') return mcpAction('create');
   if (t.id === 'mcp-delete') return mcpAction('delete');
+  if (t.id === 'mcp-dl') return mcpDownload();
+  if (t.dataset.mcpapp) { ED.mcpApp = t.dataset.mcpapp; return showDialog(); }
   if (t.dataset.copy) {
     const el = $('#' + t.dataset.copy); if (!el) return;
     const done = () => toast('Kopiert.');
