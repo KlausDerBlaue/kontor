@@ -756,7 +756,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == '/api/backups':
             return self.send_json(200, backup_overview(self.pid))
         if path == '/api/mcp':
-            return self.send_json(200, dict(mcp.status(self.pid), home=self.home()))
+            return self.send_json(200, dict(mcp.status(self.pid), home=self.mcp_home()))
         if path == '/api/profiles':
             return self.send_json(200, self.profiles_info())
         if path == '/api/vault':
@@ -950,13 +950,27 @@ class Handler(BaseHTTPRequestHandler):
     def mcp_error(self, code, mid, text, headers=None):
         return self.send_json(code, {'jsonrpc': '2.0', 'id': mid, 'error': {'code': -32001, 'message': text}}, headers)
 
+    def proxied(self):
+        """Kam die Anfrage über einen Reverse Proxy? Dann ist die Absenderadresse die des Proxys (oft im Heimnetz, etwa
+        172.19.0.x im Docker-Netz), auch wenn die Anfrage aus dem Internet stammt. Erkennbar an den Weiterleitungs-Headern
+        oder an einem eigenen Domainnamen aus ALLOWED_HOSTS."""
+        if any(self.headers.get(h) for h in ('X-Forwarded-For', 'X-Real-IP', 'Forwarded', 'X-Forwarded-Host', 'X-Forwarded-Proto')):
+            return True
+        return explicitly_allowed(_hostname(self.headers.get('Host', '')))
+
+    def mcp_home(self):
+        """MCP nur direkt aus dem Heimnetz, nie über einen Proxy"""
+        return self.home() and not self.proxied()
+
     def mcp_post(self):
         """MCP für Claude & Co.: nur aus dem Heimnetz, nur lesen, eigener Schlüssel je Profil (mcp.py).
         Die Kontor-Anmeldung gilt hier nicht: Der Schlüssel öffnet genau ein Profil und kann nichts ändern."""
         if not self.host_ok():
             return
-        if not self.home():   # auch nicht mit Schlüssel: Finanzdaten bleiben im Heimnetz
-            return self.mcp_error(403, None, 'Die MCP-Schnittstelle von Kontor ist nur aus dem Heimnetz erreichbar.')
+        if not self.mcp_home():   # auch nicht mit Schlüssel: Finanzdaten bleiben im Heimnetz
+            return self.mcp_error(403, None, 'Die MCP-Schnittstelle von Kontor ist nur direkt aus dem Heimnetz erreichbar, '
+                                             'nicht über einen Reverse Proxy.' if self.home() else
+                                             'Die MCP-Schnittstelle von Kontor ist nur aus dem Heimnetz erreichbar.')
         if AUTH['broken']:
             return self.mcp_error(503, None, 'Kontor ist gesperrt, weil sich auth.json nicht lesen lässt. Das Log nennt den Grund.')
         origin = self.headers.get('Origin')   # Browser: nur Kontor selbst, keine fremde Webseite im Heimnetz
@@ -999,8 +1013,8 @@ class Handler(BaseHTTPRequestHandler):
         """Schlüssel für das geöffnete Profil erzeugen oder entfernen"""
         act = body.get('action')
         if act == 'create':
-            if not self.home():
-                return self.send_json(403, {'error': 'Einen Schlüssel für Claude & KI gibt es nur im Heimnetz.'})
+            if not self.mcp_home():
+                return self.send_json(403, {'error': 'Einen Schlüssel für Claude & KI gibt es nur direkt im Heimnetz, nicht über einen Reverse Proxy.'})
             token = mcp.create(self.pid)
             log(f'MCP-Schlüssel für Profil „{PROFILES[self.pid]["name"]}“ erzeugt')
             return self.send_json(200, dict(mcp.status(self.pid), token=token))

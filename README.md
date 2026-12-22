@@ -62,7 +62,8 @@ Kontor bietet unter `/mcp` eine Schnittstelle nach dem Model Context Protocol. D
 lesen und Fragen beantworten wie „Was habe ich 2026 für Lebensmittel ausgegeben?“ oder „Welche Abos laufen noch?“.
 
 - **Nur lesen:** Werkzeuge `konten`, `kategorien`, `buchungen_suchen`, `summen`, `vertraege`, `kredite`. Ändern geht nicht.
-- **Nur aus dem Heimnetz:** Anfragen von außerhalb lehnt Kontor ab, auch mit gültigem Schlüssel. Deshalb funktionieren Connectors
+- **Nur aus dem Heimnetz:** Anfragen von außerhalb lehnt Kontor ab, auch mit gültigem Schlüssel, ebenso alles, was über einen
+  Reverse Proxy kommt (Header `X-Forwarded-For` u. a. oder ein Name aus `ALLOWED_HOSTS`). Deshalb funktionieren Connectors
   über claude.ai (auch in der Handy-App) nicht: Sie fragen von Servern im Internet aus an.
 - **Eigener Schlüssel je Profil:** in Kontor unter **Einstellungen → Claude & KI** erzeugen. Er wird nur einmal angezeigt, Kontor
   speichert nur einen Hash (`mcp.json` im Datenordner). Ein neuer Schlüssel ersetzt den alten.

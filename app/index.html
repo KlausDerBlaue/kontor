@@ -699,11 +699,11 @@ function mcpForm() {
     ${code('mcp-desk', JSON.stringify({ mcpServers: { kontor: { command: 'py', args: ['C:\\Users\\DEIN-NAME\\Documents\\kontor-mcp.py', url], env: { KONTOR_MCP_TOKEN: tok } } } }))}` : '';
   return `<fieldset class="sec"><legend>Claude & KI (MCP)</legend>
     <p class="muted">Claude (Desktop-App oder Claude Code) kann die Daten von „${esc(p.name)}“ lesen und Fragen dazu beantworten, z. B. „Was habe ich dieses Jahr für Lebensmittel ausgegeben?“.
-      <b>Nur lesen</b>: Claude kann nichts ändern. <b>Nur aus dem Heimnetz</b>: Die Schnittstelle antwortet nur Geräten im Heimnetz, auch mit Schlüssel. Die Antworten gehen an den KI-Anbieter, wie alles, was du Claude fragst.</p>
+      <b>Nur lesen</b>: Claude kann nichts ändern. <b>Nur aus dem Heimnetz</b>: Die Schnittstelle antwortet nur Geräten im Heimnetz, auch mit Schlüssel, und nicht über einen Reverse Proxy. Die Antworten gehen an den KI-Anbieter, wie alles, was du Claude fragst.</p>
     <p>${m.active ? `Schlüssel aktiv${m.created ? ' seit ' + esc(dDE(m.created.slice(0, 10))) : ''}.` : 'Kein Schlüssel eingerichtet, die Schnittstelle ist für dieses Profil aus.'}</p>
     ${setup}
     <div class="row"><button type="button" id="mcp-create" ${m.home ? '' : 'disabled'}>${m.active ? 'Neuen Schlüssel erzeugen' : 'Schlüssel erzeugen'}</button>${m.active ? '<button type="button" id="mcp-delete">Schlüssel entfernen</button>' : ''}</div>
-    <p class="muted">${m.active ? 'Ein neuer Schlüssel ersetzt den alten, Claude braucht dann den neuen. „Entfernen“ schaltet die Schnittstelle für dieses Profil ab. ' : ''}Adresse der Schnittstelle: <span class="num">${esc(url)}</span>${m.home ? '' : '. Einen Schlüssel gibt es nur im Heimnetz.'}</p>
+    <p class="muted">${m.active ? 'Ein neuer Schlüssel ersetzt den alten, Claude braucht dann den neuen. „Entfernen“ schaltet die Schnittstelle für dieses Profil ab. ' : ''}Adresse der Schnittstelle: <span class="num">${esc(url)}</span>${m.home ? '' : '. Einen Schlüssel gibt es nur direkt im Heimnetz, nicht über einen Reverse Proxy oder von unterwegs.'}</p>
   </fieldset>`;
 }
 async function loadMcp() {
