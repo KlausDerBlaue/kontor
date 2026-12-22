@@ -324,6 +324,8 @@ button.clip { border: 0; background: none; padding: 0 2px; color: var(--muted); 
 fieldset.sec { border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; display: flex; flex-direction: column; gap: 10px; margin: 0; }
 fieldset.sec legend { font-weight: 700; padding: 0 6px; }
 fieldset.sec h3 { margin: 6px 0 0; font-size: 1rem; }
+fieldset.sec .grow { flex: 1 1 200px; min-width: 0; }
+fieldset.sec .mono { font-family: ui-monospace, Consolas, monospace; font-size: .85em; }
 /* Profile: Umschalter in der Navigation, farbige Kante bei anderen Profilen als dem eigenen */
 .prof-btn { display: flex; align-items: center; gap: 8px; width: 100%; text-align: left; background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 6px 10px; color: var(--fg); font-weight: 600; }
 .prof-btn small { margin-left: auto; color: var(--muted); font-weight: 400; font-size: 0.786rem; }
@@ -649,6 +651,7 @@ function prefsForm() {
       `<label><input type="radio" name="pf-palette" value="${k}" ${k === v.palette ? 'checked' : ''}><i style="background:${Prefs.dark() ? p.d[0] : p.l[0]}"></i>${p.name}</label>`).join('')}</div></div>
     <p class="muted">Die Einstellungen gelten nur für diesen Browser. Auf dem Handy kannst du andere wählen.</p>
     ${Server.ok ? securityForm() : ''}
+    ${Server.ok ? mcpForm() : ''}
     <div class="row spread ed-foot"><span class="muted">${Server.info && Server.info.version ? 'Kontor ' + esc(Server.info.version) : ''}</span><button type="button" class="primary" data-ed="close">Fertig</button></div>
   </form>`;
 }
@@ -680,6 +683,42 @@ function securityForm() {
     <p class="muted">Kontor speichert nur einen Hash des Passworts, nicht das Passwort selbst. Die Variable „Passwort“ (APP_PASSWORD) in der Unraid-Vorlage kann leer bleiben.
       Gespeicherte Bank-PINs sind mit diesem Passwort verschlüsselt; beim Ändern werden sie neu verschlüsselt.</p>
   </fieldset>`;
+}
+/* Claude & KI (MCP): Schlüssel für das geöffnete Profil. Der Schlüssel steht nur direkt nach dem Erzeugen da. */
+function mcpForm() {
+  const m = ED.mcp, url = new URL('mcp', location.href).href, tok = ED.mcpToken, p = Profile.cur();
+  if (!m) return `<fieldset class="sec"><legend>Claude & KI (MCP)</legend><p class="muted">Wird geladen …</p></fieldset>`;
+  const code = (id, text) => `<div class="row nowrap"><input type="text" id="${id}" readonly value="${esc(text)}" class="grow mono" aria-label="Zum Kopieren"><button type="button" data-copy="${id}">Kopieren</button></div>`;
+  const setup = tok ? `<p class="notice">Neuer Schlüssel für „${esc(p.name)}“. Er wird nur jetzt angezeigt. Kopiere ihn gleich in die Einrichtung unten.</p>
+    ${code('mcp-token', tok)}
+    <h3>Claude Code</h3><p class="muted">Im Terminal ausführen:</p>
+    ${code('mcp-cc', `claude mcp add --transport http kontor ${url} --header "Authorization: Bearer ${tok}"`)}
+    <h3>Claude-Desktop-App</h3>
+    <p class="muted">Die Desktop-App braucht eine kleine Brücke: <a href="kontor-mcp.py" download>kontor-mcp.py herunterladen</a> und z. B. unter Dokumente ablegen (Python muss installiert sein).
+      Dann in Claude unter Einstellungen → Entwickler → Konfiguration bearbeiten in <code>claude_desktop_config.json</code> eintragen und Claude neu starten (Pfad anpassen):</p>
+    ${code('mcp-desk', JSON.stringify({ mcpServers: { kontor: { command: 'py', args: ['C:\\Users\\DEIN-NAME\\Documents\\kontor-mcp.py', url], env: { KONTOR_MCP_TOKEN: tok } } } }))}` : '';
+  return `<fieldset class="sec"><legend>Claude & KI (MCP)</legend>
+    <p class="muted">Claude (Desktop-App oder Claude Code) kann die Daten von „${esc(p.name)}“ lesen und Fragen dazu beantworten, z. B. „Was habe ich dieses Jahr für Lebensmittel ausgegeben?“.
+      <b>Nur lesen</b>: Claude kann nichts ändern. <b>Nur aus dem Heimnetz</b>: Die Schnittstelle antwortet nur Geräten im Heimnetz, auch mit Schlüssel. Die Antworten gehen an den KI-Anbieter, wie alles, was du Claude fragst.</p>
+    <p>${m.active ? `Schlüssel aktiv${m.created ? ' seit ' + esc(dDE(m.created.slice(0, 10))) : ''}.` : 'Kein Schlüssel eingerichtet, die Schnittstelle ist für dieses Profil aus.'}</p>
+    ${setup}
+    <div class="row"><button type="button" id="mcp-create" ${m.home ? '' : 'disabled'}>${m.active ? 'Neuen Schlüssel erzeugen' : 'Schlüssel erzeugen'}</button>${m.active ? '<button type="button" id="mcp-delete">Schlüssel entfernen</button>' : ''}</div>
+    <p class="muted">${m.active ? 'Ein neuer Schlüssel ersetzt den alten, Claude braucht dann den neuen. „Entfernen“ schaltet die Schnittstelle für dieses Profil ab. ' : ''}Adresse der Schnittstelle: <span class="num">${esc(url)}</span>${m.home ? '' : '. Einen Schlüssel gibt es nur im Heimnetz.'}</p>
+  </fieldset>`;
+}
+async function loadMcp() {
+  try { const r = await pfetch('api/mcp', { cache: 'no-store' }); if (!r.ok) return; const j = await r.json(); if (ED && ED.mode === 'prefs') { ED.mcp = j; showDialog(); } } catch (e) { }
+}
+async function mcpAction(action) {
+  try {
+    const r = await pfetch('api/mcp', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action }) });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) return toast(j.error || 'Das ging nicht (HTTP ' + r.status + ').', null, 9000);
+    if (!ED || ED.mode !== 'prefs') return;
+    ED.mcp = Object.assign({}, ED.mcp, j); ED.mcpToken = j.token || ''; delete ED.mcp.token; showDialog();
+    if (!j.token) toast('Schlüssel entfernt. Die MCP-Schnittstelle ist für dieses Profil aus.');
+    else { const el = $('#mcp-token'); if (el) el.scrollIntoView({ block: 'center' }); }
+  } catch (e) { toast('Server nicht erreichbar: ' + e.message); }
 }
 async function saveAccess() {
   const mode = ($('input[name="sec-remote"]:checked') || {}).value, nets = $('#sec-nets').value.split(/[\n,;]+/).map(x => x.trim()).filter(Boolean);
@@ -7116,6 +7155,14 @@ document.addEventListener('click', e => {
   const t = e.target.closest('button, a');
   if (!t) return;
   if (t.id === 'sec-access-save') return saveAccess();
+  if (t.id === 'mcp-create') return mcpAction('create');
+  if (t.id === 'mcp-delete') return mcpAction('delete');
+  if (t.dataset.copy) {
+    const el = $('#' + t.dataset.copy); if (!el) return;
+    const done = () => toast('Kopiert.');
+    if (navigator.clipboard && window.isSecureContext) return navigator.clipboard.writeText(el.value).then(done, () => { el.select(); document.execCommand('copy'); done(); });
+    el.select(); document.execCommand('copy'); return done();
+  }
   if (t.id === 'sec-pw-save') return savePassword();
   if (t.dataset.ed && ED) return editorClick(t);
   if (t.dataset.addtag) { const i = $('#ed-tags'); i.value = parseTags(i.value + ',' + t.dataset.addtag).join(', '); t.remove(); return; }
@@ -7160,7 +7207,7 @@ document.addEventListener('click', e => {
     if (g.includes(',')) return toast('Ein Tag darf kein Komma enthalten.');
     return bulkTag(g, true);
   }
-  if (t.id === 'prefs-open') { ED = { mode: 'prefs' }; return showDialog(); }
+  if (t.id === 'prefs-open') { ED = { mode: 'prefs' }; showDialog(); if (Server.ok) loadMcp(); return; }
   if (t.id === 'prof-btn') { ED = { mode: 'profiles' }; return showDialog(); }
   if (t.id === 'cash-quick' || t.dataset.cashquick) return openCash();
   if (t.id === 'cash-create') return createCashAcct();

@@ -23,6 +23,7 @@ Verträge und Abos, Kredite, Depot mit aktuellen Kursen. Die Daten bleiben auf d
 - **Depot** mit Positionen, Einstand, aktuellem Kurs (über onvista, es wird nur die ISIN übertragen) und Gewinn/Verlust
 - **Drucken und CSV-Export** der Listen und Auswertungen
 - **Backup** als JSON, stündliche, tägliche und Sicherungen vor jedem Update auf dem Server
+- **Claude & KI (MCP):** Claude (Desktop-App, Claude Code) beantwortet Fragen zu den eigenen Finanzen, nur lesend und nur aus dem Heimnetz
 
 ## Aufbau
 
@@ -55,7 +56,36 @@ rund 1.200 Buchungen von Januar 2025 bis November 2026, ETF-Sparplan, Verträge 
 In Kontor unter **Konten & Daten → Backup wiederherstellen** laden. Das ersetzt alle vorhandenen Daten, also nur in
 einer leeren Instanz (z. B. mit eigenem `DATA_DIR`). `python demo/make_demo.py` erzeugt die Datei neu.
 
+## Claude & KI (MCP)
+
+Kontor bietet unter `/mcp` eine Schnittstelle nach dem Model Context Protocol. Damit kann Claude die Daten eines Profils
+lesen und Fragen beantworten wie „Was habe ich 2026 für Lebensmittel ausgegeben?“ oder „Welche Abos laufen noch?“.
+
+- **Nur lesen:** Werkzeuge `konten`, `kategorien`, `buchungen_suchen`, `summen`, `vertraege`, `kredite`. Ändern geht nicht.
+- **Nur aus dem Heimnetz:** Anfragen von außerhalb lehnt Kontor ab, auch mit gültigem Schlüssel. Deshalb funktionieren Connectors
+  über claude.ai (auch in der Handy-App) nicht: Sie fragen von Servern im Internet aus an.
+- **Eigener Schlüssel je Profil:** in Kontor unter **Einstellungen → Claude & KI** erzeugen. Er wird nur einmal angezeigt, Kontor
+  speichert nur einen Hash (`mcp.json` im Datenordner). Ein neuer Schlüssel ersetzt den alten.
+
+Einrichten in **Claude Code**:
+
+```bash
+claude mcp add --transport http kontor http://<server>:8091/mcp --header "Authorization: Bearer <schlüssel>"
+```
+
+In der **Claude-Desktop-App** über die kleine Brücke `kontor-mcp.py` (in Kontor zum Herunterladen, braucht Python),
+eingetragen in `claude_desktop_config.json`:
+
+```json
+{"mcpServers": {"kontor": {"command": "py", "args": ["C:\\Pfad\\kontor-mcp.py", "http://<server>:8091/mcp"],
+  "env": {"KONTOR_MCP_TOKEN": "<schlüssel>"}}}}
+```
+
+Die Summen rechnet der Server wie die Übersicht der App, aber vereinfacht: Kreditraten zählen voll als Tilgung (ohne
+geschätzten Zinsanteil), Depots zeigen den Saldo der Buchungen statt des Kurswerts. Was Claude über die Schnittstelle liest,
+geht an den KI-Anbieter wie jede andere Frage an Claude.
+
 ## Datenschutz
 
 Keine Telemetrie, keine externen Skripte oder Schriften. Nach außen gehen nur der FinTS-Abruf zur eigenen Bank
-und die ISINs der Depotpositionen für die Kursabfrage.
+und die ISINs der Depotpositionen für die Kursabfrage. Die MCP-Schnittstelle ist aus, bis man einen Schlüssel erzeugt.

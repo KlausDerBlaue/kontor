@@ -30,6 +30,9 @@ direkt in DATA_DIR, jedes weitere in DATA_DIR/profile/<id> mit eigenen Daten, Si
 FinTS-Zuständen und PIN-Tresor; im Eingangsordner hat es den Unterordner <id>. Die App nennt das Profil
 bei jeder Anfrage (Header X-Kontor-Profile, bei Links ?profile=), sonst zählt das Cookie kontor_profile. Ein Profil kann ein eigenes Passwort haben: Anmeldung mit dem Profilnamen als Benutzername
 und diesem Passwort zeigt nur dieses Profil.
+
+MCP (Model Context Protocol) unter /mcp: Claude und andere KI-Assistenten lesen die Daten eines Profils, nur lesen und nur
+aus dem Heimnetz. Anmeldung mit einem eigenen Schlüssel je Profil (Kontor → Einstellungen → Claude & KI), siehe mcp.py.
 """
 import base64
 import errno
@@ -51,6 +54,7 @@ from urllib.parse import parse_qs, quote, unquote, urlparse
 
 import drop
 import fints_session
+import mcp
 import quotes
 import vault
 
@@ -731,6 +735,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(200, {'ok': True, 'version': VERSION, 'fints': fints_session.available(),
                                         'productId': bool(fints_session.PRODUCT_ID), 'auth': bool(AUTH['hash']),
                                         'vault': vault.available()})
+        if path == '/mcp':   # nur POST, ohne Server-Sent Events
+            return self.send_json(405, {'error': 'Die MCP-Schnittstelle nimmt nur POST an.'}, {'Allow': 'POST'})
         if not self.authorized():
             return
         # /api/profiles antwortet immer: Darüber findet die App das Profil, das für sie gilt
@@ -749,6 +755,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(200, store)
         if path == '/api/backups':
             return self.send_json(200, backup_overview(self.pid))
+        if path == '/api/mcp':
+            return self.send_json(200, dict(mcp.status(self.pid), home=self.home()))
         if path == '/api/profiles':
             return self.send_json(200, self.profiles_info())
         if path == '/api/vault':
@@ -864,6 +872,8 @@ class Handler(BaseHTTPRequestHandler):
     @report_disk_errors
     def do_POST(self):
         path = urlparse(self.path).path
+        if path == '/mcp':
+            return self.mcp_post()
         if not self.host_ok() or not self.same_origin(True) or not self.authorized() or self.read_only(path) or self.wrong_profile():
             return
         try:
@@ -876,6 +886,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.set_password(body if isinstance(body, dict) else {})
         if path == '/api/profiles':
             return self.manage_profiles(body if isinstance(body, dict) else {})
+        if path == '/api/mcp':
+            return self.mcp_manage(body if isinstance(body, dict) else {})
         if path == '/api/vault/delete':
             b = body if isinstance(body, dict) else {}
             vault.delete(pdir(self.pid), self.slot(), *(str(b.get(k) or '').strip() for k in ('blz', 'login', 'customer')))
@@ -933,6 +945,70 @@ class Handler(BaseHTTPRequestHandler):
                                                  'Ist der Datenordner voll oder schreibgeschützt, oder ist access.json ein Ordner?'})
         log(f'Zugriff von außen: {ACCESS_MODES[mode]}, Heimnetz {", ".join(new)}')
         return self.send_json(200, {'ok': True, 'remote': mode, 'nets': new})
+
+    # --- MCP ---
+    def mcp_error(self, code, mid, text, headers=None):
+        return self.send_json(code, {'jsonrpc': '2.0', 'id': mid, 'error': {'code': -32001, 'message': text}}, headers)
+
+    def mcp_post(self):
+        """MCP für Claude & Co.: nur aus dem Heimnetz, nur lesen, eigener Schlüssel je Profil (mcp.py).
+        Die Kontor-Anmeldung gilt hier nicht: Der Schlüssel öffnet genau ein Profil und kann nichts ändern."""
+        if not self.host_ok():
+            return
+        if not self.home():   # auch nicht mit Schlüssel: Finanzdaten bleiben im Heimnetz
+            return self.mcp_error(403, None, 'Die MCP-Schnittstelle von Kontor ist nur aus dem Heimnetz erreichbar.')
+        if AUTH['broken']:
+            return self.mcp_error(503, None, 'Kontor ist gesperrt, weil sich auth.json nicht lesen lässt. Das Log nennt den Grund.')
+        origin = self.headers.get('Origin')   # Browser: nur Kontor selbst, keine fremde Webseite im Heimnetz
+        if origin and (origin == 'null' or urlparse(origin).netloc.lower() != (self.headers.get('Host') or '').strip().lower()):
+            return self.mcp_error(403, None, 'Anfrage von einer fremden Webseite abgelehnt.')
+        h = self.headers.get('Authorization', '')
+        pid = mcp.profile_of(h[7:].strip()) if h[:7].lower() == 'bearer ' else None
+        if not pid or pid not in PROFILES:
+            return self.mcp_error(401, None, 'Schlüssel fehlt oder ist ungültig. Einen Schlüssel erzeugst du in Kontor unter '
+                                             'Einstellungen → Claude & KI (MCP).')
+        if (self.headers.get('Content-Type') or '').split(';')[0].strip().lower() != 'application/json':
+            return self.mcp_error(415, None, 'Bitte als application/json senden.')
+        try:
+            n = self.body_length()
+            if n > 1024 * 1024:
+                raise ValueError('Anfrage zu groß')
+            msg = json.loads(self.read_body(n).decode('utf-8'))
+        except (ValueError, UnicodeDecodeError) as e:
+            return self.send_json(400, {'jsonrpc': '2.0', 'id': None, 'error': {'code': -32700, 'message': f'Ungültiges JSON: {e}'}})
+
+        def load_db():
+            try:
+                with LOCK:
+                    return read_store(pid).get('data') or {}
+            except StoreBroken as e:
+                raise mcp.ToolError(str(e))
+        name = PROFILES[pid]['name']
+        if isinstance(msg, list):
+            out = [r for r in (mcp.handle(m, load_db, name, VERSION) for m in msg) if r is not None]
+        else:
+            out = mcp.handle(msg, load_db, name, VERSION)
+        if out is None or out == []:   # nur Benachrichtigungen
+            self.send_response(202)
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+            return
+        return self.send_json(200, out)
+
+    def mcp_manage(self, body):
+        """Schlüssel für das geöffnete Profil erzeugen oder entfernen"""
+        act = body.get('action')
+        if act == 'create':
+            if not self.home():
+                return self.send_json(403, {'error': 'Einen Schlüssel für Claude & KI gibt es nur im Heimnetz.'})
+            token = mcp.create(self.pid)
+            log(f'MCP-Schlüssel für Profil „{PROFILES[self.pid]["name"]}“ erzeugt')
+            return self.send_json(200, dict(mcp.status(self.pid), token=token))
+        if act == 'delete':
+            mcp.delete(self.pid)
+            log(f'MCP-Schlüssel für Profil „{PROFILES[self.pid]["name"]}“ entfernt')
+            return self.send_json(200, mcp.status(self.pid))
+        return self.send_json(400, {'error': 'Unbekannte Aktion.'})
 
     def fints_start(self, body):
         """Abruf starten. PIN aus der Eingabe oder aus dem Tresor; auf Wunsch nach erfolgreicher Anmeldung
@@ -1028,6 +1104,7 @@ class Handler(BaseHTTPRequestHandler):
                     shutil.move(src, os.path.join(trash, f'profil-{pid}-{datetime.now():%Y%m%d-%H%M%S}'))
                 PROFILES.pop(pid)
                 RETIRED.add(pid)
+                mcp.delete(pid)
                 save_profiles()
                 log(f'Profil „{p["name"]}“ gelöscht, Daten im Papierkorb')
                 return self.send_json(200, self.profiles_info())
@@ -1111,6 +1188,7 @@ def main():
             'Bitte in Kontor unter Einstellungen → Sicherheit ändern.')
     load_access()
     load_profiles()
+    mcp.init(DATA_DIR)
     if not os.path.exists(data_file(MAIN)) and os.path.exists(OLD_DATA_FILE):
         os.replace(OLD_DATA_FILE, data_file(MAIN))
         log('Datendatei finanzmanager.json in kontor.json umbenannt')
@@ -1127,6 +1205,9 @@ def main():
     log(f'Eingangsordner {drop.DROP_DIR} {"bereit" if drop.available() else "FEHLT oder nicht beschreibbar"}')
     if len(PROFILES) > 1:
         log('Profile: ' + ', '.join(f'{p["name"]} ({p["id"]})' for p in PROFILES.values()))
+    keys = [p['name'] for p in PROFILES.values() if mcp.status(p['id'])['active']]
+    if keys:
+        log(f'MCP-Schnittstelle (nur Heimnetz, nur lesen) für: {", ".join(keys)}')
     if not vault.available():
         log('Hinweis: Bibliothek cryptography fehlt, PINs lassen sich nicht speichern')
     threading.Thread(target=fints_session.janitor, daemon=True).start()
