@@ -658,6 +658,8 @@ function prefsForm() {
   </form>`;
 }
 
+/* Abmelden gibt es nur nach der Anmeldung über die Login-Seite: Eine Anmeldung per HTTP Basic merkt sich der Browser selbst */
+const logoutRow = () => Profile.session ? '<h3>Anmeldung</h3><div class="row"><button type="button" id="sec-logout">Abmelden</button><span class="muted">Meldet nur diesen Browser ab.</span></div>' : '';
 /* Sicherheit: gilt für den Server und damit für alle Geräte */
 function securityForm() {
   const a = Server.access || {}, home = !!a.home;
@@ -667,7 +669,7 @@ function securityForm() {
     <label class="field"><span>Neues Passwort, mindestens 8 Zeichen</span><input type="password" id="sec-pw-new" autocomplete="new-password"></label>
     <label class="field"><span>Neues Passwort wiederholen</span><input type="password" id="sec-pw-new2" autocomplete="new-password"></label>
     <div class="row"><button type="button" id="sec-pw-save">Passwort ändern</button></div>
-    <p class="muted">Gespeicherte Bank-PINs sind mit diesem Passwort verschlüsselt und werden beim Ändern neu verschlüsselt.</p></fieldset>`;
+    <p class="muted">Gespeicherte Bank-PINs sind mit diesem Passwort verschlüsselt und werden beim Ändern neu verschlüsselt.</p>${logoutRow()}</fieldset>`;
   const modes = { full: 'Voller Zugriff', read: 'Nur lesen', off: 'Gesperrt' };
   return `<fieldset class="sec"><legend>Sicherheit (für alle Geräte)</legend>
     <p class="muted">Dieses Gerät hat die Adresse <b class="num">${esc(a.ip || '?')}</b> und ${home ? 'zählt zum Heimnetz' : '<b>kommt von außerhalb des Heimnetzes</b>'}.</p>
@@ -683,7 +685,7 @@ function securityForm() {
     <label class="field"><span>Neues Passwort wiederholen</span><input type="password" id="sec-pw-new2" autocomplete="new-password"></label>
     <div class="row"><button type="button" id="sec-pw-save">Passwort ${a.auth ? 'ändern' : 'einrichten'}</button></div>
     <p class="muted">Kontor speichert nur einen Hash des Passworts, nicht das Passwort selbst. Die Variable „Passwort“ (APP_PASSWORD) in der Unraid-Vorlage kann leer bleiben.
-      Gespeicherte Bank-PINs sind mit diesem Passwort verschlüsselt; beim Ändern werden sie neu verschlüsselt.</p>
+      Gespeicherte Bank-PINs sind mit diesem Passwort verschlüsselt; beim Ändern werden sie neu verschlüsselt.</p>${logoutRow()}
   </fieldset>`;
 }
 /* Claude & KI (MCP): Schlüssel für das geöffnete Profil. Der Schlüssel steht nur direkt nach dem Erzeugen da, die Vorlagen
@@ -779,7 +781,8 @@ async function savePassword() {
     const r = await pfetch('api/password', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ old, new: nw }) });
     const j = await r.json().catch(() => ({}));
     if (!r.ok) return toast(j.error || 'Ändern ging nicht (HTTP ' + r.status + ').', null, 9000);
-    toast('Passwort gespeichert. Der Browser fragt gleich nach dem neuen Passwort.', null, 6000);
+    if (j.session) { showDialog(); return toast('Passwort gespeichert. Du bleibst hier angemeldet, andere Geräte melden sich neu an.', null, 6000); }
+    toast('Passwort gespeichert. Gleich meldest du dich mit dem neuen Passwort an.', null, 6000);
     setTimeout(() => location.reload(), 2500);
   } catch (e) { toast('Server nicht erreichbar: ' + e.message); }
 }
@@ -789,6 +792,13 @@ function downBanner() {
   $('#main').insertAdjacentHTML('afterbegin', `<div class="access-banner" id="down-banner" role="alert"><p><b>${esc(Server.down)}</b></p>
     <p>${DB.tx.length ? 'Du siehst den letzten Stand aus diesem Browser.' : 'In diesem Browser liegt keine Kopie deiner Daten, deshalb ist Kontor hier leer.'}${Server.readOnly() ? '' : Store.full ? ' <b>Der Speicher dieses Browsers ist voll, neue Änderungen gehen beim Schließen verloren.</b> Sichere den Stand jetzt als Datei.' : ' Änderungen bleiben vorerst nur hier. Sobald der Server die Daten wieder liefert, übernimmt Kontor sie oder fragt, welcher Stand gelten soll.'}</p>
     <div class="row"><button type="button" id="down-retry">Erneut versuchen</button>${DB.tx.length ? '<button type="button" id="down-save">Stand dieses Browsers als Datei sichern</button>' : ''}</div></div>`);
+}
+/* Sitzung weg (abgelaufen, Server neu gestartet, anderswo abgemeldet oder Passwort geändert): Der Hinweis bleibt stehen, bis neu
+   geladen wird. Kein Toast, den überschriebe die nächste Meldung. */
+function loginBanner() {
+  if (!Profile.out || $('#login-banner')) return;
+  $('#main').insertAdjacentHTML('afterbegin', `<div class="access-banner" id="login-banner" role="alert"><p><b>Du bist nicht mehr angemeldet.</b> ${Store.full ? '<b>Der Speicher dieses Browsers ist voll, offene Änderungen gehen beim Anmelden verloren.</b> Sichere den Stand vorher als Datei.' : 'Was du jetzt änderst, bleibt in diesem Browser und kommt nach dem Anmelden auf den Server.'}</p>
+    <div class="row"><button type="button" class="primary" id="login-again">Anmelden</button>${Store.full ? '<button type="button" id="down-save">Stand dieses Browsers als Datei sichern</button>' : ''}</div></div>`);
 }
 function accessBanner() {
   if (!Server.readOnly() || $('#access-banner')) return;
@@ -813,7 +823,7 @@ const Profile = {
   keep(id) { try { sessionStorage.setItem('kontor-profil', id); } catch (e) { } },
   set(id) { this.keep(id); document.cookie = `kontor_profile=${id}; path=${location.pathname.replace(/[^/]*$/, '') || '/'}; max-age=31536000; SameSite=Strict`; },
   cur() { return this.list.find(p => p.id === this.id) || { id: this.id, name: this.id === 'main' ? 'Ich' : this.id, color: '' }; },
-  take(j) { this.list = j.profiles || []; this.scoped = !!j.scoped; this.drop = j.drop || ''; this.auth = !!j.auth; this.loaded = true; },
+  take(j) { this.list = j.profiles || []; this.scoped = !!j.scoped; this.drop = j.drop || ''; this.auth = !!j.auth; this.session = !!j.session; this.loaded = true; },
   /* true, wenn der Server ein anderes Profil vorgibt als dieser Tab (gelöscht oder Anmeldung nur für ein Profil) */
   async load() {
     this.keep(this.id);
@@ -849,7 +859,25 @@ const Profile = {
     this.take(j); this.apply(); return j;
   }
 };
-const pfetch = (url, o = {}) => fetch(url, { ...o, headers: { ...o.headers, 'X-Kontor-Profile': Profile.id } });
+/* Jede Anfrage nennt ihr Profil. Antwortet der Server „nicht angemeldet“, bleibt die Seite stehen, damit keine Eingabe verloren
+   geht, und zeigt einen Hinweis (loginBanner). Nach dem Neuladen kommt die Anmeldeseite. */
+const pfetch = async (url, o = {}) => {
+  const r = await fetch(url, { ...o, headers: { ...o.headers, 'X-Kontor-Profile': Profile.id } });
+  if (r.status === 401 && r.headers.get('X-Kontor-Login') && !Profile.out) { Profile.out = true; loginBanner(); }
+  return r;
+};
+async function logout() {
+  // Erst alles speichern: Nach dem Abmelden nimmt der Server nichts mehr an. Ist die Sitzung schon weg, bleibt das Offene in diesem Browser.
+  for (let i = 0; i < 40 && !Profile.out && (Server.pending || Server.busy); i++) {
+    if (Server.pending && !Server.busy) await Server.push(); else await new Promise(r => setTimeout(r, 150));
+  }
+  if (!Profile.out && (Server.pending || Server.busy)) return toast('Speichern hängt noch. Bitte gleich nochmal versuchen.');
+  try {
+    const r = await fetch('api/logout', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ path: location.pathname.replace(/[^/]*$/, '') || '/' }) });
+    if (!r.ok) return toast('Abmelden ging nicht (HTTP ' + r.status + ').');
+    Profile.leave = Profile.out && !Store.full; location.reload();
+  } catch (e) { toast('Server nicht erreichbar: ' + e.message); }
+}
 const PROFILE_COLORS = ['#c2410c', '#7c3aed', '#2563eb', '#be185d', '#4d7c0f', '#b45309', '#0e7490', '#2f9e8f'];
 function profilesForm() {
   const e = ED, P = Profile, nextColor = PROFILE_COLORS[(P.list.length - 1 + PROFILE_COLORS.length) % PROFILE_COLORS.length];
@@ -941,6 +969,7 @@ const Server = {
   ok: false, loading: false, down: '', info: null, rev: null, saved: null, pending: null, timer: null, busy: false, again: false, conflict: false, failed: false, other: null,
   async boot() {
     if (!/^https?:$/.test(location.protocol)) return;
+    try { sessionStorage.removeItem('kontor-login'); } catch (e) { }   // Merker der Anmeldeseite: Die Anmeldung hat gehalten
     // Bis die Daten da sind, zeigt Kontor die Kopie aus diesem Browser. Was jemand darin schon ändert, wird vorgemerkt.
     const start = known => { const b = Store.unsaved() || Store.base() || known; this.loading = !!b; if (b) { this.rev = b.rev; this.saved = b.saved; } };
     start();
@@ -1063,7 +1092,8 @@ window.addEventListener('storage', e => {
   }
   DB = ensureModel(Store.load()); if (ED) closeDialog(); Server.offline(Server.down); toast('Änderung aus einem anderen Tab übernommen.');
 });
-window.addEventListener('beforeunload', e => { if (Server.pending || Server.busy || (Store.full && (Server.down || Server.conflict))) { e.preventDefault(); e.returnValue = ''; } });
+/* Profile.leave: Neuladen zum Anmelden. Die offenen Änderungen liegen in diesem Browser und gehen nach dem Anmelden an den Server. */
+window.addEventListener('beforeunload', e => { if (((Server.pending || Server.busy) && !Profile.leave) || (Store.full && (Server.down || Server.conflict || Profile.out))) { e.preventDefault(); e.returnValue = ''; } });
 const Store = {
   full: false,   // letzter Stand passte nicht in den Browser-Speicher
   own: false,    // in diesem Tab geändert, ohne dass die Daten vom Server geladen waren
@@ -6858,7 +6888,7 @@ function render() {
   const n = contractAlerts().length, b = $('#co-badge');
   b.hidden = !n; b.textContent = n; b.title = n ? `${n} Kündigungsfristen bald fällig` : '';
   $('#cash-quick').hidden = !cashAccts().length;
-  accessBanner(); downBanner();
+  accessBanner(); downBanner(); loginBanner();
 }
 
 /* ---------- Drucken ----------
@@ -7207,6 +7237,7 @@ document.addEventListener('click', e => {
     el.select(); document.execCommand('copy'); return done();
   }
   if (t.id === 'sec-pw-save') return savePassword();
+  if (t.id === 'sec-logout') return logout();
   if (t.dataset.ed && ED) return editorClick(t);
   if (t.dataset.addtag) { const i = $('#ed-tags'); i.value = parseTags(i.value + ',' + t.dataset.addtag).join(', '); t.remove(); return; }
   if (t.id === 'quotes-refresh') return refreshQuotes();
@@ -7436,6 +7467,7 @@ document.addEventListener('click', e => {
   }
   else if (t.id === 'backup') downloadBackup();
   else if (t.id === 'down-retry') location.reload();
+  else if (t.id === 'login-again') { Profile.leave = !Store.full; location.reload(); }
   else if (t.id === 'down-save') downloadBackup(DB, 'browser');
   else if (t.id === 'wipe') {
     $('#wipe-box').innerHTML = '<span>Wirklich alles löschen?</span><button class="danger" id="wipe-yes">Ja, endgültig löschen</button><button id="wipe-no">Abbrechen</button>';

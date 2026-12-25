@@ -16,7 +16,8 @@ Umgebungsvariablen:
   BACKUP_DAYS       Anzahl täglicher Sicherungen (Standard 30, 0 = alle behalten)
   ALLOWED_HOSTS     zusätzliche Hostnamen (z. B. hinter einem Reverse Proxy), kommagetrennt
 
-Anmeldung per Browser-Dialog (Benutzername beliebig). Passwort vergessen: DATA_DIR/auth.json löschen,
+Anmeldung im Browser über eine Login-Seite (Benutzername beliebig), danach gilt ein Sitzungs-Cookie. Skripte und
+andere Programme melden sich wie bisher per HTTP Basic an. Passwort vergessen: DATA_DIR/auth.json löschen,
 APP_PASSWORD neu setzen und APP_PASSWORD_HASH leeren (der Hash hat Vorrang).
 Zugriff aus anderen Netzen (z. B. VPN) regelt DATA_DIR/access.json: voll, nur lesen oder gesperrt.
 Ohne Passwort sind Adressen aus dem Internet gesperrt, außer sie sind dort als Heimnetz eingetragen.
@@ -44,6 +45,7 @@ import json
 import mimetypes
 import os
 import re
+import secrets
 import shutil
 import sys
 import threading
@@ -443,6 +445,75 @@ def password_ok(pw, h=None):
     return False
 
 
+def login_scope(user, pw):
+    """Wofür gilt diese Anmeldung? (scope, hash): scope '' = Hauptpasswort (alle Profile) oder Profil-ID = nur dieses Profil,
+    hash = der Hash, gegen den geprüft wurde. None = passt nicht."""
+    h = AUTH['hash']
+    if password_ok(pw, h):
+        return '', h
+    p = profile_by_login(user)
+    h = p['hash'] if p else ''
+    return (p['id'], h) if h and password_ok(pw, h) else None
+
+
+# ---------- Sitzungen ----------
+# Nach der Anmeldung über die Login-Seite bekommt der Browser ein Cookie mit einer zufälligen Kennung. Die Sitzung dazu liegt
+# nur im Arbeitsspeicher: Sie hält das Passwort, weil daraus bei Bedarf der Schlüssel des PIN-Tresors entsteht (vault.py),
+# und das soll nie auf den Datenträger. Nach einem Neustart des Servers meldet man sich neu an.
+# Eine Sitzung gilt nur, solange der Hash unverändert ist, gegen den sie geprüft wurde: Wird das Passwort geändert oder
+# entfernt oder das Profil gelöscht, sind alle anderen Sitzungen dazu abgemeldet.
+SESSION_COOKIE = 'kontor_session'
+SESSION_IDLE = 12 * 3600        # ohne „angemeldet bleiben“: so lange nach der letzten Anfrage
+SESSION_KEEP = 30 * 86400       # mit „angemeldet bleiben“
+SESSION_MAX = 50                # je Hauptanmeldung und je Profil: Wer sich oft anmeldet, verdrängt nur eigene Sitzungen
+SESSION_RENEW = 86400           # „angemeldet bleiben“: so oft bekommt der Browser das Cookie mit neuer Frist
+COOKIE_PATH = re.compile(r'/[A-Za-z0-9._~/-]{0,200}')
+SESSIONS = {}                   # Kennung -> {'pw', 'scope', 'hash', 'idle', 'until', 'path', 'keep', 'sent', 'seen'}
+_SESSION_LOCK = threading.Lock()
+
+
+def session_hash(scope):
+    if scope:
+        p = PROFILES.get(scope)
+        return p['hash'] if p else ''
+    return AUTH['hash']
+
+
+def session_new(pw, scope, checked, keep, path):
+    """checked: der Hash, gegen den das Passwort geprüft wurde. Wurde es inzwischen geändert, gilt die Sitzung von Anfang an nicht."""
+    tok, now = secrets.token_urlsafe(32), time.time()
+    idle = SESSION_KEEP if keep else SESSION_IDLE
+    with _SESSION_LOCK:
+        for k in [k for k, s in SESSIONS.items() if s['until'] < now]:
+            SESSIONS.pop(k)
+        own = sorted((k for k, s in SESSIONS.items() if s['scope'] == (scope or None)), key=lambda k: SESSIONS[k]['seen'])   # am längsten unbenutzt zuerst
+        for k in own[:max(0, len(own) - SESSION_MAX + 1)]:
+            SESSIONS.pop(k)
+        SESSIONS[tok] = {'pw': pw, 'scope': scope or None, 'hash': checked, 'idle': idle, 'until': now + idle, 'path': path,
+                         'keep': bool(keep), 'sent': now, 'seen': now}
+    return tok
+
+
+def session_get(tok, touch=True):
+    """Gültige Sitzung zu dieser Kennung, sonst None. Eine Anfrage verlängert sie (touch), außer der Minutenabfrage der App."""
+    now = time.time()
+    with _SESSION_LOCK:
+        s = SESSIONS.get(tok) if tok else None
+        if not s:
+            return None
+        if s['until'] < now or not s['hash'] or s['hash'] != session_hash(s['scope']):
+            SESSIONS.pop(tok, None)
+            return None
+        if touch:
+            s['until'], s['seen'] = now + s['idle'], now
+        return s
+
+
+def session_end(tok):
+    with _SESSION_LOCK:
+        return SESSIONS.pop(tok, None) if tok else None
+
+
 # ---------- Zugriff aus anderen Netzen ----------
 # „Heimnetz“ sind die eingetragenen Netze (Standard: 192.168.x.x und 172.16-31.x.x, dazu immer localhost).
 # Unraid-WireGuard vergibt meist 10.253.0.x, das zählt dann als „von außen“.
@@ -640,8 +711,8 @@ class Handler(BaseHTTPRequestHandler):
             self.deny(code, text)
         return False
 
-    def authorized(self):
-        self.scope, self.pw = None, ''      # scope: Profil-ID bei Anmeldung mit Profilpasswort, sonst alle Profile
+    def unlocked(self):
+        """Nicht gesperrt? Sonst antworten und False."""
         if self.mode() == 'off':
             why = 'Kontor ist von außerhalb des Heimnetzes gesperrt.'
             if self.no_password() and not AUTH['broken']:
@@ -656,35 +727,143 @@ class Handler(BaseHTTPRequestHandler):
             return self.locked(503, 'Kontor ist gesperrt: Die Passwortdatei auth.json im Datenordner lässt sich nicht lesen. Entweder die '
                                'Datei reparieren oder sie löschen und APP_PASSWORD neu setzen, dann Kontor neu starten. Ohne APP_PASSWORD '
                                'startet Kontor danach ohne Anmeldung. Die Finanzdaten sind davon nicht betroffen.')
+        return True
+
+    def authorized(self):
+        # scope: Profil-ID bei Anmeldung mit Profilpasswort, sonst alle Profile. session: angemeldet über die Login-Seite
+        self.scope, self.pw, self.session, self.renew = None, '', None, None
+        if not self.unlocked():
+            return False
         if not AUTH['hash']:
+            return self.enter()
+        # Die Sitzung zuerst: Ein Browser schickt einen veralteten Basic-Kopf sonst bei jeder Anfrage mit, und jede Fehlprüfung
+        # kostet PBKDF2. Die Minutenabfrage des Eingangsordners verlängert die Sitzung nicht, sonst liefe sie bei offenem Tab nie ab.
+        s = session_get(self.cookie(self.session_name()), touch=urlparse(self.path).path != '/api/drop')
+        if s:
+            self.scope, self.pw, self.session = s['scope'], s['pw'], s
+            if s['keep'] and time.time() - s['sent'] > SESSION_RENEW:
+                s['sent'], self.renew = time.time(), s
             return self.enter()
         h = self.headers.get('Authorization', '')
         if h.startswith('Basic '):
             try:
                 user_pw = base64.b64decode(h[6:]).decode('utf-8')
                 user, pw = user_pw.split(':', 1) if ':' in user_pw else ('', '')
-                if password_ok(pw):
-                    self.pw = pw
-                    return self.enter()
-                p = profile_by_login(user)
-                if p and p['hash'] and password_ok(pw, p['hash']):
-                    self.scope, self.pw = p['id'], pw
+                found = login_scope(user, pw)
+                if found:
+                    self.scope, self.pw = found[0] or None, pw
                     return self.enter()
             except Exception:
                 pass
+        return self.ask_login()
+
+    def session_name(self):
+        """Name des Sitzungs-Cookies. Cookies gelten je Hostname, nicht je Port: Mit dem Port im Namen kommen sich mehrere
+        Kontor-Instanzen auf einem Rechner nicht in die Quere."""
+        host = self.headers.get('Host') or ''
+        port = host.rsplit(':', 1)[-1] if ':' in host else ''
+        return SESSION_COOKIE + ('_' + port if port.isdigit() and len(port) <= 5 else '')
+
+    def cookie(self, name):
+        # Nur das eigene Cookie lesen: SimpleCookie bricht an Cookies anderer Apps unter derselben Adresse ab, z. B. ui={"tab":1}
+        found = re.findall(r'(?:^|;)\s*' + re.escape(name) + r'=([^;]*)', self.headers.get('Cookie') or '')
+        return found[-1].strip() if found else ''
+
+    def ask_login(self):
+        """Nicht angemeldet. Ein Seitenaufruf im Browser führt zur Anmeldeseite. Andere Anfragen aus einem Browser bekommen
+        401 ohne die Aufforderung zu HTTP Basic, sonst erschiene dessen Anmeldedialog. Alles andere (Skripte, curl) bekommt
+        die Aufforderung wie bisher. Einen Browser erkennt der Server an Sec-Fetch-Mode (kommt nur über https und localhost)
+        oder am Sitzungs-Cookie: Das schickt er auch nach dem Abmelden und nach einem Neustart des Servers noch mit."""
+        path, page = urlparse(self.path).path, os.path.join(APP_DIR, 'login.html')
+        if os.path.isfile(page):    # ohne die Seite (eigener APP_DIR mit älterem Stand) bleibt es für alle bei HTTP Basic
+            if self.command == 'GET' and 'text/html' in (self.headers.get('Accept') or '').lower():
+                if path not in ('/', '/index.html'):     # die Seite ruft api/login relativ zur Startseite auf
+                    self.send_response(302)
+                    self.send_header('Location', '../' * (path.count('/') - 1) or './')
+                    self.send_header('Content-Length', '0')
+                    self.end_headers()
+                    return False
+                with open(page, 'rb') as f:
+                    body = f.read()
+                self.send_response(200)     # eine gewöhnliche Seite: 401 ohne WWW-Authenticate wäre unüblich, mit käme der Dialog des Browsers
+                self.send_header('Content-Type', 'text/html; charset=utf-8')
+                self.send_header('Content-Length', str(len(body)))
+                self.send_header('Cache-Control', 'no-store')
+                self.send_header('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
+                                 "img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'")
+                self.end_headers()
+                self.wfile.write(body)
+                return False
+            if self.headers.get('Sec-Fetch-Mode') or self.cookie(self.session_name()):
+                self.skip_body()
+                self.send_json(401, {'error': 'Nicht angemeldet.', 'login': True}, {'X-Kontor-Login': '1'})
+                return False
         self.send_response(401)
         self.send_header('WWW-Authenticate', 'Basic realm="Kontor", charset="UTF-8"')
         self.send_header('Content-Length', '0')
         self.end_headers()
         return False
 
+    def skip_body(self):
+        """Body ungelesen verwerfen: Sonst sieht der Browser bei einer großen Anfrage nur einen Verbindungsabbruch statt der Antwort"""
+        try:
+            n = min(self.body_length(), MAX_BODY)
+            self.connection.settimeout(60)
+            while n > 0:
+                got = self.rfile.read(min(n, 65536))
+                if not got:
+                    break
+                n -= len(got)
+        except (OSError, ValueError):
+            pass
+        finally:
+            self.connection.settimeout(None)
+
+    def session_cookie(self, tok, path, keep):
+        """Set-Cookie für die Sitzung. Nach dem Abmelden bleibt das Cookie mit dem Wert „aus“ stehen, bis der Browser schließt:
+        Daran erkennt ask_login den Browser. Lax: Ein Link von einer anderen Seite öffnet Kontor angemeldet, fremde Seiten
+        können aber weder Daten abrufen noch etwas ändern (dazu same_origin)."""
+        https = (self.headers.get('Origin') or '').lower().startswith('https://') or \
+            (self.headers.get('X-Forwarded-Proto') or '').split(',')[0].strip().lower() == 'https'
+        age = f'; Max-Age={SESSION_KEEP}' if tok and keep else ''
+        return f'{self.session_name()}={tok or "aus"}; Path={path}; HttpOnly; SameSite=Lax{age}{"; Secure" if https else ""}'
+
+    def login(self):
+        """Anmeldung über die Login-Seite: prüft wie HTTP Basic und legt eine Sitzung an"""
+        if not self.host_ok() or not self.same_origin(True) or not self.unlocked():
+            return
+        try:
+            if self.body_length() > 4096:
+                raise ValueError('Anfrage zu groß')
+            body = self.read_json()
+            if not isinstance(body, dict):
+                raise ValueError('kein Objekt')
+        except Exception as e:
+            return self.send_json(400, {'error': f'Ungültige Anfrage: {e}'})
+        if not AUTH['hash']:
+            return self.send_json(200, {'ok': True, 'auth': False})
+        pw, path = str(body.get('password') or ''), str(body.get('path') or '/')
+        found = login_scope(str(body.get('user') or ''), pw)
+        if not found:
+            return self.send_json(401, {'error': 'Das Passwort stimmt nicht.'})
+        path, keep = path if COOKIE_PATH.fullmatch(path) else '/', bool(body.get('keep'))
+        tok = session_new(pw, found[0], found[1], keep, path)
+        return self.send_json(200, {'ok': True, 'auth': True}, {'Set-Cookie': self.session_cookie(tok, path, keep)})
+
+    def logout(self):
+        if not self.host_ok() or not self.same_origin(True):
+            return
+        try:
+            body = self.read_json() if self.body_length() <= 4096 else {}
+        except Exception:
+            body = {}
+        s = session_end(self.cookie(self.session_name()))
+        path = s['path'] if s else str(body.get('path') or '/') if isinstance(body, dict) else '/'
+        return self.send_json(200, {'ok': True}, {'Set-Cookie': self.session_cookie('', path if COOKIE_PATH.fullmatch(path) else '/', False)})
+
     def enter(self):
         """Angemeldet: Profil dieser Anfrage festlegen"""
-        pid = self.scope
-        if not pid:
-            # Nur das eigene Cookie lesen: SimpleCookie bricht an Cookies anderer Apps unter derselben Adresse ab, z. B. ui={"tab":1}
-            found = re.findall(r'(?:^|;)\s*kontor_profile=([^;]*)', self.headers.get('Cookie') or '')
-            pid = found[-1].strip() if found else MAIN
+        pid = self.scope or self.cookie('kontor_profile') or MAIN
         self.pid = pid if pid in PROFILES else MAIN
         # Das Cookie teilen sich alle Tabs. Nennt die App ihr Profil selbst, gilt das, aber nur im Rahmen dieser Anmeldung.
         want = self.headers.get('X-Kontor-Profile') or (parse_qs(urlparse(self.path).query).get('profile') or [''])[0]
@@ -705,6 +884,10 @@ class Handler(BaseHTTPRequestHandler):
                                           'Bitte die Seite neu laden.', 'profile': self.pid})
         return self.stale
 
+    def session_mark(self):
+        """Zusatz für Antworten: angemeldet über die Login-Seite. Bei HTTP Basic bleiben die Antworten, wie sie waren."""
+        return {'session': True} if self.session else {}
+
     def slot(self):
         """Fach im PIN-Tresor: je nachdem, mit welchem Passwort angemeldet wurde"""
         return 'profile' if self.scope else 'main'
@@ -723,6 +906,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def end_headers(self):
         self.common_headers()
+        s = getattr(self, 'renew', None)
+        if s:   # „angemeldet bleiben“: Die Frist im Browser läuft sonst 30 Tage nach der Anmeldung ab, auch bei täglicher Nutzung
+            self.renew = None
+            self.send_header('Set-Cookie', self.session_cookie(next((k for k, v in list(SESSIONS.items()) if v is s), ''), s['path'], True))
         super().end_headers()
 
     # --- Routen ---
@@ -737,6 +924,8 @@ class Handler(BaseHTTPRequestHandler):
                                         'vault': vault.available()})
         if path == '/mcp':   # nur POST, ohne Server-Sent Events
             return self.send_json(405, {'error': 'Die MCP-Schnittstelle nimmt nur POST an.'}, {'Allow': 'POST'})
+        if path in ('/logo.svg', '/logo-180.png') and self.mode() != 'off':   # für die Login-Seite, stehen auch im öffentlichen Quelltext
+            return self.serve_static(path)
         if not self.authorized():
             return
         # /api/profiles antwortet immer: Darüber findet die App das Profil, das für sie gilt
@@ -874,6 +1063,10 @@ class Handler(BaseHTTPRequestHandler):
         path = urlparse(self.path).path
         if path == '/mcp':
             return self.mcp_post()
+        if path == '/api/login':    # vor der Anmeldeprüfung und auch bei „nur lesen“
+            return self.login()
+        if path == '/api/logout':
+            return self.logout()
         if not self.host_ok() or not self.same_origin(True) or not self.authorized() or self.read_only(path) or self.wrong_profile():
             return
         try:
@@ -1062,8 +1255,8 @@ class Handler(BaseHTTPRequestHandler):
     def profiles_info(self):
         lst = [{'id': p['id'], 'name': p['name'], 'color': p['color'], 'password': bool(p['hash'])}
                for p in PROFILES.values() if not self.scope or p['id'] == self.scope]
-        return {'current': self.pid, 'scoped': bool(self.scope), 'profiles': lst,
-                'drop': drop_dir(self.pid), 'auth': bool(AUTH['hash'])}
+        return dict({'current': self.pid, 'scoped': bool(self.scope), 'profiles': lst,
+                     'drop': drop_dir(self.pid), 'auth': bool(AUTH['hash'])}, **self.session_mark())
 
     def manage_profiles(self, body):
         if self.scope:
@@ -1136,12 +1329,15 @@ class Handler(BaseHTTPRequestHandler):
             if password_ok(new):   # Hauptpasswort: öffnete alle Profile. Den Grund nicht nennen, sonst kennt er es
                 return self.send_json(400, {'error': 'Dieses Passwort lässt sich nicht verwenden. Bitte ein anderes wählen.'})
             with LOCK:
-                p['hash'] = make_hash(new)
+                with _SESSION_LOCK:     # Hash und eigene Sitzung in einem Zug, sonst wirft eine Anfrage dazwischen die Sitzung heraus
+                    p['hash'] = make_hash(new)
+                    if self.session:
+                        self.session['pw'], self.session['hash'] = new, p['hash']
                 _AUTH_OK.clear()
                 save_profiles()
             vault.rekey(pdir(self.scope), 'profile', old, new)
             log(f'Passwort für Profil „{p["name"]}“ geändert')
-            return self.send_json(200, {'ok': True, 'auth': True})
+            return self.send_json(200, dict({'ok': True, 'auth': True}, **self.session_mark()))
         if AUTH['hash'] and not password_ok(old):
             return self.send_json(403, {'error': 'Das bisherige Passwort stimmt nicht.'})
         if new and len(new) < 8:
@@ -1151,7 +1347,13 @@ class Handler(BaseHTTPRequestHandler):
         if new and any(password_ok(new, p['hash']) for p in list(PROFILES.values())):   # dessen Anmeldung öffnete sonst alle Profile. Den Grund nicht nennen
             return self.send_json(400, {'error': 'Bitte ein anderes Passwort wählen.'})
         try:
-            set_password_hash(make_hash(new) if new else '')
+            h = make_hash(new) if new else ''
+            with _SESSION_LOCK:     # Hash und eigene Sitzung in einem Zug, sonst wirft eine Anfrage dazwischen die Sitzung heraus
+                set_password_hash(h)
+                if self.session and new:
+                    self.session['pw'], self.session['hash'] = new, h
+                if not new:         # ohne Anmeldung braucht niemand eine Sitzung, die Passwörter sollen nicht im Speicher bleiben
+                    SESSIONS.clear()
         except OSError as e:
             log(f'auth.json nicht beschreibbar: {e}')
             return self.send_json(500, {'error': 'Das Passwort ließ sich nicht speichern, es bleibt beim bisherigen Stand. '
@@ -1162,7 +1364,7 @@ class Handler(BaseHTTPRequestHandler):
             except OSError as e:   # die Tresore der übrigen Profile trotzdem umschlüsseln
                 log(f'PIN-Tresor von Profil {pid} nicht umgeschlüsselt: {e.strerror}')
         log('Passwort geändert' if new else 'Anmeldung abgeschaltet')
-        return self.send_json(200, {'ok': True, 'auth': bool(new)})
+        return self.send_json(200, dict({'ok': True, 'auth': bool(new)}, **(self.session_mark() if new else {})))
 
     def serve_static(self, path):
         rel = unquote(path).lstrip('/') or 'index.html'

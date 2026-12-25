@@ -126,6 +126,11 @@ PDFs müssen echten Text enthalten. Eingescannte Auszüge ohne Texterkennung lan
   **Passwort vergessen:** `appdata/kontor/auth.json` löschen, in der Vorlage ein neues Passwort eintragen, Container neu starten.
   Ist dort `APP_PASSWORD_HASH` gesetzt, die Variable dabei leeren: Sie hat Vorrang vor dem neuen Passwort.
   Dasselbe hilft, wenn die Datei beschädigt ist: Kontor bleibt dann gesperrt, statt ohne Anmeldung zu starten.
+- **Anmelden.** Im Browser zeigt Kontor eine Anmeldeseite, die auch Passwortmanager ausfüllen können. Der Benutzername ist
+  beliebig, außer bei der Anmeldung an einem einzelnen Profil. Danach gilt die Anmeldung für diesen Browser, bis er
+  geschlossen wird oder 12 Stunden nichts passiert, mit „angemeldet bleiben“ 30 Tage. **Abmelden** steht unter
+  Einstellungen → Sicherheit. Nach einem Neustart des Containers melden sich alle neu an: Die Anmeldungen liegen nur im
+  Arbeitsspeicher. Skripte und andere Programme melden sich wie bisher per HTTP Basic an (`curl -u x:passwort …`).
 - Nicht ins Internet freigeben. Für den Zugriff von unterwegs WireGuard (in Unraid eingebaut) nutzen.
 - **Zugriff über VPN begrenzen:** In Kontor unter **Einstellungen → Sicherheit** wählen, was Geräte außerhalb des
   Heimnetzes dürfen: voller Zugriff, nur lesen oder gesperrt. Heimnetz sind standardmäßig `192.168.0.0/16` und

@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Kontor · Anmelden</title>
+<link rel="icon" type="image/svg+xml" href="logo.svg">
+<link rel="apple-touch-icon" href="logo-180.png">
+<meta name="theme-color" content="#1f9e8a">
+<style>
+/* Anmeldeseite: Der Server liefert sie anstelle der App, solange niemand angemeldet ist (server/app.py, ask_login).
+   Ein normales Formular, damit Passwortmanager es ausfüllen können. Keine externen Schriften oder Skripte. */
+:root { --bg: #f3f5f6; --surface: #ffffff; --fg: #16232b; --muted: #5b6b74; --line: #d9e0e4; --accent: #0f7a6c; --minus: #b4413a; color-scheme: light; }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) { --bg: #0e1518; --surface: #162126; --fg: #e3eaed; --muted: #93a3ab; --line: #26353c; --accent: #3cc2ad; --minus: #e2766e; color-scheme: dark; }
+}
+:root[data-theme="dark"] { --bg: #0e1518; --surface: #162126; --fg: #e3eaed; --muted: #93a3ab; --line: #26353c; --accent: #3cc2ad; --minus: #e2766e; color-scheme: dark; }
+* { box-sizing: border-box; }
+html, body { margin: 0; min-height: 100%; }
+body { background: var(--bg); color: var(--fg); font: 15px/1.5 "Segoe UI", system-ui, -apple-system, Roboto, sans-serif; display: flex; align-items: center; justify-content: center; min-height: 100vh; padding: 16px; }
+form { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 24px; width: 100%; max-width: 360px; display: flex; flex-direction: column; gap: 14px; }
+h1 { margin: 0 0 4px; font-size: 1.4rem; display: flex; align-items: center; gap: 10px; }
+h1 img { width: 32px; height: 32px; }
+label { display: flex; flex-direction: column; gap: 4px; }
+label.check { flex-direction: row; align-items: center; gap: 8px; }
+small, .muted { color: var(--muted); }
+input[type="text"], input[type="password"] { font: inherit; color: inherit; background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 9px 10px; width: 100%; }
+input:focus-visible, button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+button { font: inherit; font-weight: 600; color: #fff; background: var(--accent); border: 0; border-radius: 8px; padding: 10px; cursor: pointer; }
+:root[data-theme="dark"] button { color: #0e1518; }
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) button { color: #0e1518; } }
+button:disabled { opacity: .6; cursor: default; }
+#msg { color: var(--minus); margin: 0; min-height: 1.5em; }
+</style>
+</head>
+<body>
+<form id="login" method="post" action="api/login" autocomplete="on">
+  <h1><img src="logo.svg" alt="">Kontor</h1>
+  <label><span>Benutzername</span><input type="text" id="user" name="username" autocomplete="username" autocapitalize="none" spellcheck="false">
+    <small>Beliebig. Nur für die Anmeldung an einem einzelnen Profil dessen Name.</small></label>
+  <label><span>Passwort</span><input type="password" id="pw" name="password" autocomplete="current-password" required autofocus></label>
+  <label class="check"><input type="checkbox" id="keep" name="keep"><span>Auf diesem Gerät angemeldet bleiben (30 Tage)</span></label>
+  <button type="submit" id="go">Anmelden</button>
+  <p id="msg" role="alert"></p>
+</form>
+<script>
+(() => {
+  // Hell oder dunkel wie in der App eingestellt
+  try { const t = (JSON.parse(localStorage.getItem('kontor-darstellung')) || {}).theme; if (t === 'dark' || t === 'light') document.documentElement.setAttribute('data-theme', t); } catch (e) { }
+  const $ = id => document.getElementById(id), msg = $('msg'), TRY = 'kontor-login';
+  // Eben erst angemeldet und wieder hier: Der Browser hat das Cookie nicht behalten
+  try { const t = +sessionStorage.getItem(TRY); sessionStorage.removeItem(TRY); if (t && Date.now() - t < 15000) msg.textContent = 'Die Anmeldung hat geklappt, aber der Browser hat sie nicht behalten. Bitte Cookies für diese Seite erlauben.'; } catch (e) { }
+  $('login').addEventListener('submit', async e => {
+    e.preventDefault();
+    const go = $('go'); go.disabled = true; msg.textContent = '';
+    try {
+      const r = await fetch('api/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, credentials: 'same-origin', cache: 'no-store',
+        body: JSON.stringify({ user: $('user').value, password: $('pw').value, keep: $('keep').checked, path: location.pathname.replace(/[^/]*$/, '') || '/' }) });
+      const j = await r.json().catch(() => ({}));
+      if (r.ok && j.ok) { try { sessionStorage.setItem(TRY, String(Date.now())); } catch (err) { } return location.reload(); }
+      msg.textContent = j.error || 'Anmelden ging nicht (HTTP ' + r.status + ').'; $('pw').select();
+    } catch (err) { msg.textContent = 'Server nicht erreichbar: ' + err.message; }
+    go.disabled = false;
+  });
+})();
+</script>
+</body>
+</html>
