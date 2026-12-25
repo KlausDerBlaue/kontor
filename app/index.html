@@ -1168,7 +1168,11 @@ function ibanOk(s) {
 const fmtIban = s => (s || '').replace(/\s/g, '').toUpperCase().replace(/(.{4})/g, '$1 ').trim();
 function onlineStatus(i) {
   const o = i.online || {};
-  if (o.method === 'fints') return i.blz && o.url && o.login ? ['FinTS vorbereitet', 'ok'] : ['FinTS unvollständig', 'warn'];
+  if (o.method === 'fints') {
+    if (!i.blz || !o.url || !o.login) return ['FinTS unvollständig', 'warn'];
+    // lastFetch steht auch nach einem Abruf, bei dem alle Konten scheiterten; synced bekommt ein Konto erst, wenn seine Umsätze kamen
+    return o.lastFetch && Object.values(DB.accounts).some(a => a.institute === i.id && a.synced) ? ['FinTS aktiv', 'ok'] : ['FinTS vorbereitet', 'ok'];
+  }
   if (o.method === 'psd2') return ['PSD2 vorgemerkt', ''];
   return ['Nur Datei-Import', ''];
 }
