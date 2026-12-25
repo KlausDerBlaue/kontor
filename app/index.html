@@ -118,7 +118,7 @@ details summary::-webkit-details-marker { display: none; }
 details summary .name::before { content: "▸ "; color: var(--muted); }
 details[open] summary .name::before { content: "▾ "; }
 .cat-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(40px, 90px) 105px; gap: 10px; align-items: center; padding: 4px 0; }
-.donuts { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 18px 28px; }
+.donuts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr)); gap: 18px 28px; }
 .donut { margin: 0; }
 .donut figcaption { font-weight: 600; margin-bottom: 8px; }
 .donut-body { display: flex; gap: 16px; align-items: center; flex-wrap: wrap; }
@@ -180,7 +180,7 @@ select.mini { font-size: 0.857rem; padding: 2px 4px; margin-top: 4px; max-width:
 .field.check > span { font-weight: 400; font-size: 1rem; color: var(--fg); }
 .field textarea { width: 100%; background: var(--surface); border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; font: inherit; color: inherit; resize: vertical; }
 .contact-text { white-space: pre-line; }
-.contact-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 12px; margin-bottom: 16px; }
+.contact-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 300px), 1fr)); gap: 12px; margin-bottom: 16px; }
 .contact-grid > .panel { margin: 0; }
 .contact-card > div { margin-top: 4px; }
 details.contact summary { cursor: pointer; color: var(--accent, inherit); }
